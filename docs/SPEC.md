@@ -371,8 +371,8 @@ never queued with a snapshot taken before the wait (see R2.2.4, invariant 3).
   > via `vivaldi.tabsPrivate.setGroupProperties`, mirroring Vivaldi's own
   > `createTabStack`, `setFixedStackTitle` and `setStackColor`. Workspace-tab
   > ordering is reproduced by the order phase (R2.2.2b) through
-  > `vivaldi.tabsPrivate.move` with a strip index — Vivaldi's own `moveToIndex`
-  > call — and the workspace named explicitly; `chrome.tabs.move(id,{index:-1})`
+  > `vivaldi.tabsPrivate.move` relative to a tab or stack's local external id,
+  > with the workspace named explicitly; `chrome.tabs.move(id,{index:-1})`
   > must not be used (the strip index spans all workspaces, and moving to the
   > window end reassigns the tab to a neighbouring workspace).
 
@@ -525,8 +525,10 @@ that workspace is being reconciled.
   >
   > **Note (a grouping that never lands is not published):** if any grouping is
   > still not in `vivExtData` when the waits give up, `applyDesired` reports
-  > `settled: false` and R2.2.3 is **skipped entirely** for that round, the write
-  > re-armed `groupSettleRetryMs` later instead. Publishing the half-applied
+  > `settled: false`. The version remains pending; all writes of that workspace
+  > are held, including manual ones. **Reconcile** is retried once after
+  > `groupSettleRetryMs`; a later open, peer event or manual reconcile can try
+  > again. A refused order move follows the same rule. Publishing the half-applied
   > state would be an instruction to every peer to undo the grouping — the truth
   > late is strictly better than a lie now.
 
@@ -617,10 +619,9 @@ that workspace is being reconciled.
   document order stay where they are (longest increasing subsequence), and
   each of the others is moved once, to sit right after its predecessor in the
   sequence (the unit heading the sequence goes in front of the first kept
-  one). Each move is one `vivaldi.tabsPrivate.move` to a strip index — the
-  call Vivaldi's own `moveToIndex` makes — naming the workspace and passing
-  `do-not-reparent`; if a build takes the workspace argument as "park at the
-  end of that workspace", the same move without it is tried. The strip is
+  one). Each move names the workspace and places a tab or group external id
+  `above` or `below` another. Use `strip-up` for whole units and `strip-down`
+  for members, check the move result, and verify the landing. The strip is
   **re-read before every move** rather than simulated.
 
   > **Note (the placement rules):** a stack moves as **one run**, every member
@@ -661,14 +662,9 @@ that workspace is being reconciled.
   >
   > **Note (what is left alone):** the pinned strip, and any tab no document
   > speaks for — a loading tab the document does not name, an empty new tab, an
-  > excepted address — which simply keeps its place. A unit that does not land
-  > where it was sent is logged once and left; the acknowledgement then
-  > describes the order this device actually has. No timer retries it: a
-  > browser that will not reproduce an order costs one differing rendering,
-  > which the provenance rules make harmless. `VivaSync.diagOrder()` reports
-  > what a build does with an index move, and whether a top-level tab placed at
-  > a stack's edge is absorbed into it — a hazard this design never provokes
-  > but cannot rule out offline.
+  > excepted address — which simply keeps its place. An unsuccessful placement
+  > is logged and holds publication as in R2.2.2. `VivaSync.diagOrder()` tests
+  > the relative moves and stack membership against the running build.
 
 - **R2.2.3.** Write an updated `<workspace_name>-<device_name>.json` per R2.1.1
   — **only if the resulting local state differs from what was last written**
@@ -1152,6 +1148,15 @@ Code comments refer to them by number.
   (Operational notes).
 
 ### Tab order
+
+- **F19. Treating a numeric private move target as a strip index.** On
+  Vivaldi 8.3.4191.47 the number identifies a *tab*. A missing target returns
+  `{success:false, message:"can't resolve target"}` without throwing, while
+  `target-is-tab` in a stack-create call is rejected at schema validation.
+  The offline double implemented the old vocabulary and interpreted indices
+  exactly as the caller expected. *Replaced by* unambiguous external-id
+  targets (R2.2.2b), checking the native result and testing the receive path
+  in a disposable Vivaldi profile (`node test/live-receive.js`).
 
 - **F13. Order sync by anchored placement** (in an earlier prototype engine,
   not this code base). It synchronized order first with per-tab fractional

@@ -253,6 +253,7 @@ const doc = (items, tsOffset) =>
   // what we last published, and the signature gate alone would let it out.
   const D5 = "https://code.claude.com/docs/en/mcp";
   const before7 = env.noteByTitle("Work-boxA.json").content;
+  W.tunables({groupSettleRetryMs: 500, minNoteWriteGapMs: 0});
   env.setGroupingSupport({ addToStack: false, createStack: false });
   await env.updateNote("Work-boxB.json",
     doc([tab(C), stack("Docs", [D1, D2]), tab(D3), tab(D4), tab(D5)], 960));
@@ -261,7 +262,15 @@ const doc = (items, tsOffset) =>
      env.noteByTitle("Work-boxA.json").content === before7,
      JSON.stringify((JSON.parse(env.noteByTitle("Work-boxA.json").content).items || [])
        .map((i) => i.type + ":" + (i.url || (i.tabs || []).length))));
+  await W.writeNow(); // strongest possible late writer: not masked by the throttle
+  ok("7f. a later write cannot publish the partial rendering either",
+     env.noteByTitle("Work-boxA.json").content === before7, env.layout(WORK));
   env.setGroupingSupport({ addToStack: true, createStack: true });
+  const recovered = () => JSON.parse(env.noteByTitle("Work-boxA.json").content);
+  for (let i = 0; i < 50 && recovered().version !== 960; i++) await env.sleep(100);
+  ok("7g. retry applies the SAME version, then acknowledges the actual stack",
+     recovered().origin === "boxB" && recovered().version === 960 &&
+     recovered().items.some(i => i.type === "stack" && i.name === "Docs" && i.tabs.length === 2), env.layout(WORK));
 
   // ===========================================================================
   // 8. One stale id must not abandon the whole delete list.

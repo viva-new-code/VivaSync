@@ -22,14 +22,9 @@ const MOD_PATH = nodePath.join(__dirname, "..", "mod", "vivasync-mod.js");
 const WS = { WORK: 1717425015828.0, PERSONAL: 1783536779848.0, LOCAL: 1782868462499.0 };
 
 // The tweak vocabulary tabsPrivate.move accepts, verbatim from the TypeError a
-// real Vivaldi 8.1 throws when handed anything else. Anything not on this list
+// real Vivaldi 8.3 throws when handed anything else. Anything not on this list
 // makes the call fail outright — see the validation in tabsPrivate.move below.
-const VALID_TWEAKS = [
-  "above", "below", "collapsed-above", "create-group", "create-new-group",
-  "detached", "do-not-reparent", "expand-related", "into", "on",
-  "strip-accordion", "strip-down", "strip-no-stacks", "strip-up",
-  "target-is-tab", "ungroup", "untile",
-];
+const VALID_TWEAKS = require("./fixtures/vivaldi-api.json").verified["tweak vocabulary"];
 
 function createEnv(opts = {}) {
   const deviceName = opts.deviceName || "boxA";
@@ -156,7 +151,8 @@ function createEnv(opts = {}) {
   };
 
   // ---- tabs ----------------------------------------------------------------
-  const ext = (o) => JSON.stringify(o);
+  let nextExt = 1;
+  const ext = (o) => JSON.stringify({ ext_id: `tab-ext-${nextExt++}`, ...o });
   let TABS = (opts.tabs || [
     { id: 11, url: "https://a.example/", title: "A", ws: WS.WORK, active: true },
     { id: 12, url: "https://b.example/", title: "B", ws: WS.WORK },
@@ -467,7 +463,8 @@ function createEnv(opts = {}) {
       // move(); the tweak list is what distinguishes them (see ADAPTER).
       move: (o, cb) => {
         const ids = (o.tabIds || []).map(Number);
-        const moving = ids.map((i) => TABS.find((t) => t.id === i)).filter(Boolean);
+        const moving = o.extIds ? TABS.filter((t) => o.extIds.includes(extOf(t).ext_id) || o.extIds.includes(groupOf(t)))
+          : ids.map((i) => TABS.find((t) => t.id === i)).filter(Boolean);
         const tweaks = o.tweaks || [];
         // The real API VALIDATES the tweak vocabulary and throws on anything
         // outside it. A double that accepted whatever it was handed would let
@@ -483,17 +480,13 @@ function createEnv(opts = {}) {
             VALID_TWEAKS.join(", ") + "."
           );
         }
-        // The real API tells a TAB target from an INDEX by the "target-is-tab"
-        // tweak (bundle.js createTabStack passes it; its moveToIndex does not),
-        // a GROUP target is the group's ext id (Vivaldi's "drop a tab onto a
-        // stack"), and any other non-negative number is a strip index. A
-        // double that took every numeric target for a tab id would stack an
-        // index move onto whichever tab happened to have that id.
-        const target = tweaks.includes("target-is-tab") ? TABS.find((t) => t.id === Number(o.target)) : null;
+        const target = TABS.find((t) => t.id === o.target || extOf(t).ext_id === o.target);
         const targetGroup = TABS.some((t) => groupOf(t) === String(o.target))
           ? String(o.target) : null;
-        const targetIndex = !target && !targetGroup && typeof o.target === "number" && o.target >= 0
-          ? o.target : null;
+        if (!target && !targetGroup && o.target !== -1 && o.target !== "last") {
+          const res = { success: false, message: "can't resolve target" };
+          return cb ? cb(res) : Promise.resolve(res);
+        }
         let group = null;
         const wantsNew = tweaks.includes("create-new-group") && canCreateStack;
         const wantsJoin =
@@ -534,11 +527,13 @@ function createEnv(opts = {}) {
         else applyGrouping();
         // pinToWorkspace: assign the workspace and place at the end of ITS
         // region. "do-not-reparent" means stack membership is left alone.
-        if (targetIndex != null) {
-          // An INDEX move (bundle.js moveToIndex; the engine's order phase).
-          placeAt(moving, targetIndex, o.workspaceId != null ? o.workspaceId : null);
-          OPS.push({ op: "move", ids: moving.map((t) => t.id), target: targetIndex });
-        } else if (o.workspaceId != null) {
+        if (tweaks.includes("above") || tweaks.includes("below")) {
+          const rest = TABS.filter((t) => !moving.includes(t));
+          const anchors = rest.filter((t) => targetGroup ? groupOf(t) === targetGroup : t === target);
+          const i = tweaks.includes("above") ? rest.indexOf(anchors[0]) : rest.indexOf(anchors.at(-1)) + 1;
+          placeAt(moving, i, o.workspaceId);
+          OPS.push({ op: "move", ids: moving.map((t) => t.id), target: i });
+        } else if (o.workspaceId != null && (o.target === -1 || o.target === "last")) {
           for (const t of moving) {
             setExt(t, { workspaceId: o.workspaceId });
             if (groupOf(t)) parkWithGroup(t, groupOf(t));

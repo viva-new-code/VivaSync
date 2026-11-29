@@ -64,7 +64,7 @@ VivaSync.debug()               // open the Debug window
 VivaSync.about()               // open the About dialog
 VivaSync.status()              // the Debug window's rows as data: [{key, status, detail}]
 VivaSync.diagPin()             // what this build honours about `pinned` (create / update / move / workspace)
-VivaSync.diagOrder()           // what this build does with an index move (the order phase's primitive)
+VivaSync.diagOrder()           // test relative placement of tabs, whole stacks, and members
 VivaSync.log(n)                // last n lines of the mod's log ring buffer
 VivaSync.autoPull(false)       // stop pulling on peer note changes (switch-only), this session
 VivaSync.urlSettle(4000)       // how long a URL must hold still before it is published (ms), this session
@@ -92,9 +92,8 @@ trace log. Current ones:
   stack comes apart on both machines.
 - `VivaSync.diagDetach()` — confirms the stack-*leave* primitive. Run it after
   a Vivaldi update, because without it top-level tabs get swallowed by stacks.
-- `VivaSync.diagOrder()` — what the build does with an INDEX move, the order
-  phase's one primitive: whether a tab and a whole stack run land at the index
-  asked for, keep their workspace, whether reordering a member **inside its
+- `VivaSync.diagOrder()` — whether a tab and a whole stack run land on the
+  requested side of an anchor, keep their workspace, whether reordering a member **inside its
   own run** keeps it in the stack (`memberReorderKeptGroup`), and whether a
   top-level tab placed at a stack's edge is absorbed into it
   (`afterAbsorbed`, `beforeAbsorbed`, `runKeptGroup`). Run it after a Vivaldi
@@ -140,6 +139,7 @@ it in the requirement it belongs to.
 ```bash
 ./test/run.sh          # whole offline suite, ~3 min, no dependencies
 ./test/run.sh 03       # just the reconcile regressions
+node test/live-receive.js       # check this checkout in a disposable real Vivaldi profile (Linux)
 node test/cdp.js 'VivaSync.diagNotes()'   # evaluate in a RUNNING browser's main.html
 ```
 
@@ -325,7 +325,7 @@ The `ADAPTER` object in `vivasync-mod.js` is the single seam for Vivaldi interna
 - **Creating/modifying stacks** therefore goes through `vivaldi.tabsPrivate.move({tabIds, target, tweaks})`, naming via `vivaldi.tabsPrivate.setGroupProperties({groupExtId, groupTitle})` and **colouring via the same call with `{groupExtId, groupColor}`** — one property per call, as Vivaldi's own `setFixedStackTitle` / `setStackColor` do, so neither erases the other (`VivaSync.diagMakeStack()` → `nameKeptOnColor`). The colour is one of `color1`..`color9` or `""` for none; `ADAPTER.setStackColor` / `stackColorOf` / `awaitStackColor` are its seam, and the token is never validated against that list (a later build may add to it). **`move` validates the tweak vocabulary and throws on an unknown name** — it does not ignore it. The three calls, each matching what bundle.js itself does:
   | Operation | `target` | `tweaks` | bundle.js |
   |---|---|---|---|
-  | create a stack | first tab id | `["do-not-reparent","create-new-group","target-is-tab"]` | `createTabStack` |
+  | create a stack | first tab's string `ext_id` | `["do-not-reparent","create-new-group"]` | `createTabStack` |
   | add to an existing stack | **the group ext id** | `["do-not-reparent","on","create-group"]` (no `target-is-tab`) | `endInternalDragging` |
   | take a tab out | `-1` + `workspaceId` | `["untile","ungroup"]` | `removeFromTabStack` |
 
@@ -348,7 +348,7 @@ The `ADAPTER` object in `vivasync-mod.js` is the single seam for Vivaldi interna
 - **Workspace list** is NOT in window extData (Vivaldi 8.0). It's the pref `vivaldi.workspaces.list`, read in-context via `vivaldi.prefs.get` (`ADAPTER.workspaceList`, 15s cache, `forceRefresh` for UI).
 - **Workspace ids** are float timestamps (`1717425015828.0`); normalize with `String(Number(id))` before comparing (`ADAPTER.wsKey`). **Active workspace** = `workspaceId` from the active tab's `vivExtData` (version-independent).
 - **Never `chrome.tabs.move(id, {index:-1})` on a workspace tab.** The tab-strip index spans ALL workspaces; moving to the window end reassigns the tab to a neighbouring workspace and it vanishes from this one. Created tabs already append in creation order. Likewise never move a stack member individually outside its own run — it leaves the stack.
-- **Reordering goes through `ADAPTER.moveToIndex`**: `vivaldi.tabsPrivate.move` with a **numeric `target`** (a strip index in the post-removal frame, chrome.tabs.move semantics — exactly what bundle.js's own `moveToIndex` passes), the `workspaceId` named explicitly (so the move cannot re-home the tab), and `do-not-reparent` (what bundle.js passes for its move-to-beginning/end). The landing index is read back; if the build takes the workspace argument as "park at the end of that workspace", the same call without it is tried. The order phase (`applyOrder`, R2.2.2b) only ever moves **whole units** — a top-level tab, or every member of a stack in one call — to **boundaries between units**, and re-reads the strip before each move. The one exception is reordering a stack's members, where the target lies between two members of the **same** group and each move is verified: a member that left its run is put back with `addToStack` and that stack's reordering is abandoned for the round. It is driven by an **order plan the create phase builds** (one entry per desired item, in document order, naming the live tab ids that satisfy it), never by re-matching addresses here — a tab the apply has just opened is `loading` and therefore `volatile`, and a phase that skipped volatile units would leave a tab a peer opened from a link at the end of the strip. Volatility is about never *closing* a tab, not about never moving one. Whether a real build absorbs a top-level tab placed at a stack's edge is measured by `VivaSync.diagOrder()`, not assumed (SPEC.md F13).
+- **Reordering goes through `ADAPTER.moveNextTo`**. Place a tab or whole group (string external id) `above` or `below` an anchor, with `workspaceId` explicit. Upper-strip moves address stacks by group id on either side; member moves address individual tabs on the lower strip. Use indices to plan and verify, never as private move targets. Check both the resolved result and the actual landing (order, workspace and group). The plan uses local identities recorded at create/adopt time, so even a still-loading tab can be placed without re-matching URLs. See R2.2.2b, F19 and `test/live-receive.js`.
 
 A reachable webpack registry (`window.webpackChunkgapp_browser_react`) also exists; `VIV` in `vivasync-mod.js` can pull Vivaldi internal functions out of it for the diagnostics, but the reconcile path doesn't need it (it uses `vivaldi.tabsPrivate` directly).
 
@@ -499,10 +499,10 @@ details):
    Phase 2 then waits for each grouping to reach `vivExtData` before returning,
    because the write that follows would otherwise describe a state the browser
    is still mid-way through. When a grouping never lands at all, `applyDesired`
-   returns `{settled:false}` and `reconcile` **publishes nothing this round**,
-   re-arming the write `SETTINGS.groupSettleRetryMs` later: the truth late beats
-   a lie now, because the lie is an instruction to every peer to undo the
-   grouping.
+   returns `{settled:false}` and `reconcile` holds writes of this workspace
+   until apply succeeds. Retry the **apply** once after `groupSettleRetryMs`,
+   then on the next open, manual reconcile or peer event. Never just re-arm
+   the write: a delayed snapshot of loose tabs can still undo the grouping.
 
 ### No polling
 

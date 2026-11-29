@@ -54,7 +54,7 @@
   // Debug window, the startup log line and VivaSync.introspect()). Bump it
   // here and nowhere else — there is no build step to stamp it from.
   const NAME = "VivaSync";
-  const VERSION = "0.17.2";
+  const VERSION = "0.17.3";
   const FOLDER = "VivaSync"; // notes folder holding every sync document
   const CONFIG_TITLE = "sync.config";
   const STARTED_AT = Date.now();
@@ -973,13 +973,27 @@
     // returns it; we cannot choose it (so cross-device stack identity is matched
     // by name/contents, not id — see applyDesired).
 
-    // Create a NEW stack containing the given tab ids. Returns the new group id.
+    // A resolved promise can still be a rejection by the move backend. Surface
+    // its reason rather than treating e.g. "can't resolve target" as success.
+    async move(props) {
+      const api = vivaldi.tabsPrivate;
+      const res = await apiCall(api.move, api, props);
+      if (res?.success === false) throw new Error(`${props.debug}: ${res.message || "move refused"}`);
+      return res;
+    },
+
+    // A tab's string ext_id is unambiguous; numeric targets changed meaning
+    // between 8.1 and 8.3. Name its workspace too: a move with no workspace
+    // can take the new stack into the default workspace.
     async createStack(tabIds) {
       if (!tabIds || tabIds.length === 0) return null;
-      const res = await vivaldi.tabsPrivate.move({
+      const ext = this.parseTabExt(await chrome.tabs.get(tabIds[0]));
+      if (!ext.ext_id) throw new Error("createStack: target tab has no ext_id");
+      const res = await this.move({
         tabIds,
-        target: tabIds[0],
-        tweaks: ["do-not-reparent", "create-new-group", "target-is-tab"],
+        target: ext.ext_id,
+        ...(ext.workspaceId != null ? { workspaceId: ext.workspaceId } : {}),
+        tweaks: ["do-not-reparent", "create-new-group"],
         debug: "vivasync.createStack",
       });
       return res && res.group ? res.group : null;
@@ -1000,9 +1014,11 @@
     // VIVA-DIAG: VivaSync.diagAddToStack() exercises this against a live build.
     async addToStack(tabId, groupExtId) {
       if (!groupExtId) throw new Error("addToStack needs a group id");
-      await vivaldi.tabsPrivate.move({
+      const { workspaceId } = this.parseTabExt(await chrome.tabs.get(tabId));
+      await this.move({
         tabIds: [tabId],
         target: groupExtId,
+        ...(workspaceId != null ? { workspaceId } : {}),
         tweaks: ["do-not-reparent", "on", "create-group"],
         debug: "vivasync.addToStack",
       });
@@ -1115,7 +1131,7 @@
       //    because the tab-strip index spans ALL workspaces and moving to the
       //    window end reassigns the tab to a neighbouring workspace.
       try {
-        await vivaldi.tabsPrivate.move({
+        await this.move({
           tabIds: [tabId],
           target: -1,
           windowId: winId,
@@ -1129,7 +1145,7 @@
       if (await left()) return true;
       // 2. A move that is simply allowed to reparent (no "do-not-reparent").
       try {
-        await vivaldi.tabsPrivate.move({
+        await this.move({
           tabIds: [tabId],
           target: -1,
           windowId: winId,
@@ -1216,7 +1232,7 @@
     // workspaceId explicitly (as Vivaldi's own move-to-workspace does) forces
     // the assignment; target:-1 keeps relative (creation) order.
     async pinToWorkspace(tabId, workspaceId, winId) {
-      await vivaldi.tabsPrivate.move({
+      await this.move({
         tabIds: [tabId],
         target: -1,
         windowId: winId,
@@ -1226,38 +1242,28 @@
       });
     },
 
-    // Move tabs to a STRIP INDEX, membership untouched — the order phase's one
-    // primitive, and bundle.js's own `moveToIndex` call (tabsPrivate.move with
-    // a numeric target; "do-not-reparent" is what bundle.js passes for its
-    // move-to-beginning/end). `target` is the index the first moved tab ends
-    // up at once the movers are taken out of the strip — chrome.tabs.move
-    // semantics, which is how bundle.js computes the indices it passes. The
-    // workspace is named explicitly, because a bare index move is the
-    // chrome.tabs.move({index}) hazard: the strip index spans every workspace
-    // and a tab re-homed by its neighbours vanishes from this one. Should a
-    // build take the workspace argument to mean "move to the end of that
-    // workspace" and ignore the index, the plain index move is tried next.
-    // Both are verified by reading the strip back; the caller only ever asks
-    // for a boundary between units (a whole stack moves as one call), so the
-    // movers never land inside another stack's run — see applyOrder.
-    // VIVA-DIAG: VivaSync.diagOrder() exercises it against a live build.
-    async moveToIndex(tabIds, target, winId, workspaceId) {
-      const landedAt = async () => {
-        const t = await chrome.tabs.get(tabIds[0]).catch(() => null);
-        return t ? t.index : -1;
-      };
-      const attempt = async (extra, debug) => {
-        try {
-          await vivaldi.tabsPrivate.move({
-            tabIds, target, windowId: winId, tweaks: ["do-not-reparent"], debug, ...extra,
-          });
-        } catch (e) {
-          console.debug(LOG, debug, "failed:", e && e.message);
-        }
-        return (await landedAt()) === target;
-      };
-      if (await attempt({ workspaceId }, "vivasync.moveToIndex")) return true;
-      return attempt({}, "vivasync.moveToIndex.plain");
+    // Model a drag on the correct level of the tab strip. Targeting a stack
+    // MEMBER on the upper level can absorb a neighbouring loose tab; moving
+    // its tabIds individually can dissolve the stack. Use the GROUP ext id
+    // for the whole unit on either side, and tab ext ids on the member strip.
+    async moveNextTo(movers, anchors, after, winId, workspaceId, inside = false) {
+      const get = async (id) => this.parseTabExt(await chrome.tabs.get(id));
+      const from = await get(movers[0]), to = await get(anchors[0]);
+      const source = movers.length > 1 ? from.group : from.ext_id;
+      const target = anchors.length > 1 ? to.group : to.ext_id;
+      if (!source || !target || source === target) return false;
+      await this.move({ extIds: [source], target, windowId: winId, workspaceId,
+        tweaks: ["do-not-reparent", after ? "below" : "above", inside ? "strip-down" : "strip-up"],
+        debug: "vivasync.moveNextTo" });
+      const tabs = (await this.tabsInWindow(winId)).sort((a, b) => a.index - b.index);
+      const anchor = tabs.findIndex((t) => t.id === (after ? anchors.at(-1) : anchors[0]));
+      const start = after ? anchor + 1 : anchor - movers.length;
+      return anchor >= 0 && movers.every((id, i) => {
+        const t = tabs[start + i];
+        if (t?.id !== id) return false;
+        const ext = this.parseTabExt(t);
+        return this.wsKey(ext.workspaceId) === this.wsKey(workspaceId) && ext.group === from.group;
+      });
     },
   };
 
@@ -2103,6 +2109,7 @@
       if (!isSynced(ws.name)) continue;
       // R2.4: never serialize a workspace we haven't opened this session.
       if (!openedWorkspaces.has(ws.name)) continue;
+      if (reconciling.has(ws.name) || incomplete.has(ws.name)) continue;
       // Do not publish a snapshot taken mid-navigation: a loading tab's URL is
       // transient (pre-redirect, or still about:blank), and publishing it sends
       // peers a URL that will not exist a second later — they open it, it
@@ -2241,6 +2248,7 @@
         }
         continue;
       }
+      if (reconciling.has(ws.name) || incomplete.has(ws.name) || writing.has(ws.name)) continue;
       writing.add(ws.name);
       try {
         // Provenance (see the block above). The first write after an apply
@@ -2461,6 +2469,7 @@
     }
     lastSig.delete(name);
     ackPending.delete(name);
+    incomplete.delete(name);
     current.delete(name);
     openedWorkspaces.delete(name);
     everHadContent.delete(name);
@@ -2488,6 +2497,7 @@
   // the workspace until it is done (see `reconciling` there), and the write the
   // reconcile itself ends with runs once it is out of the set.
   const reconciling = new Set(); // workspace names with a reconcile in flight
+  const incomplete = new Map(); // failed apply: suppress ALL writes until a successful pull
   async function reconcile(workspaceName, opts) {
     if (reconciling.has(workspaceName)) return;
     reconciling.add(workspaceName);
@@ -2591,7 +2601,8 @@
     // ("Move to workspace"): Vivaldi switches into the target, the target has
     // a peer's newer state pending, and the moved tabs are in no document, so
     // a plain whole-document apply would close them outright.
-    if (unpublished && (!newest || sameState(newestProv, cur) || newestProv.version <= cur.version)) {
+    const pending = incomplete.get(workspaceName);
+    if (!pending && unpublished && (!newest || sameState(newestProv, cur) || newestProv.version <= cur.version)) {
       console.debug(LOG, "defer pull for", workspaceName, "— unpublished local changes (on open)");
       pullWanted = true;
       scheduleWrite();
@@ -2628,7 +2639,17 @@
     // a FRESH origination, numbered above the remote (noteVersion has seen
     // it), so the remote's device adopts it and neither side's work is lost.
     let desired = newest.data;
-    if (own && (unpublished || !lastSig.has(workspaceName))) {
+    if (pending) {
+      // A partial apply is not local news. Keep genuine additions/closes from
+      // an earlier merge, and edits made SINCE the failed attempt (even if a
+      // newer peer document has since superseded the one we tried).
+      if (pending.desired !== pending.remote) {
+        const m = withLocalNews(desired, pending.remote, pending.desired, true);
+        if (m.changed) desired = m.doc;
+      }
+      const m = withLocalNews(desired, pending.partial, liveSnap, true);
+      if (m.changed) desired = m.doc;
+    } else if (own && (unpublished || !lastSig.has(workspaceName))) {
       const merged = withLocalNews(newest.data, own.data, liveSnap, unpublished);
       if (merged.changed) {
         console.info(LOG, "reconcile:", workspaceName, "keeping", merged.changed,
@@ -2639,7 +2660,13 @@
     current.set(workspaceName, newestProv);
     if (desired === newest.data) ackPending.set(workspaceName, newestProv);
     else ackPending.delete(workspaceName);
-    const applied = await applyDesired(workspaceName, desired);
+    let applied;
+    try {
+      applied = await applyDesired(workspaceName, desired);
+    } catch (e) {
+      console.error(LOG, "apply failed for", workspaceName, e);
+      applied = { settled: false };
+    }
     if (applied && applied.skipped) {
       // Nothing was applied, so nothing was adopted: the remote stays pending.
       current.set(workspaceName, cur);
@@ -2657,16 +2684,26 @@
     // the exchange terminates as soon as the devices agree.
     //
     // Unless a grouping never reached vivExtData (invariant 6). A snapshot taken
-    // now would describe tabs the browser is still moving, and every peer would
-    // apply that as an instruction to undo the grouping. Publish nothing this
-    // round and re-arm the write with a settle-sized delay: whatever is actually
-    // true a moment from now is what goes out, late rather than wrong.
+    // now would describe tabs the browser is still moving. A delayed WRITE
+    // has the very same problem: retry the apply, not the write. One timed
+    // retry per state; further attempts require another open or peer event.
     if (applied && applied.settled === false) {
-      console.warn(LOG, "not publishing", workspaceName,
-        "— a grouping has not landed yet; retrying the write in", SETTINGS.groupSettleRetryMs + "ms");
-      scheduleWrite(SETTINGS.groupSettleRetryMs);
+      current.set(workspaceName, cur);
+      ackPending.delete(workspaceName);
+      const failure = { prov: newestProv, remote: newest.data, desired, partial: liveSnap };
+      incomplete.set(workspaceName, failure);
+      failure.partial = buildSnapshot(await ADAPTER.tabsInWindow(winId), target.id, workspaceName);
+      console.warn(LOG, "not publishing", workspaceName, "— layout not applied:", describeProv(newestProv));
+      if (!pending || !sameState(pending.prov, newestProv)) {
+        setTimeout(() => {
+          if (incomplete.get(workspaceName) === failure) {
+            reconcile(workspaceName).catch((e) => console.error(LOG, "retry failed:", e));
+          }
+        }, SETTINGS.groupSettleRetryMs);
+      }
       return;
     }
+    incomplete.delete(workspaceName);
     // The write that follows is the acknowledgement: ackPending makes it carry
     // the origin's provenance whichever path it lands through — a tab still
     // loading defers it, a grouping that has not settled re-arms it, a write
@@ -2838,12 +2875,8 @@
   //     the front, and their order is not compared (signature);
   //   - a tab no document speaks for (loading and unknown, blank, excepted) is
   //     never moved and simply keeps its place.
-  // No timer anywhere: a unit that does not land where it was sent is logged
-  // and left, and a member that leaves its stack is put back and that stack's
-  // reordering abandoned for this round. The acknowledgement then publishes the
-  // order this device actually has under the peer's provenance, which the peer
-  // never applies (invariant 2), so an order the browser will not reproduce
-  // costs one differing rendering — never a swap. Returns the number of moves.
+  // A failed placement aborts this order pass. The caller holds publication
+  // and schedules a bounded re-apply. Returns the number of successful moves.
   async function applyOrder(orderPlan, ws, winId) {
     const wsKey = ADAPTER.wsKey(ws.id);
     let strip = [], byId = new Map();
@@ -2873,23 +2906,17 @@
       const gid = gidOfPlan(u.plan);
       return gid == null ? [] : runOf(gid);
     };
-    // Move `movers` so that they sit immediately after (or before) `anchorIds`,
-    // with the target computed in the post-removal frame — see
-    // ADAPTER.moveToIndex. Returns false when nothing needed doing.
-    const moveNextTo = async (movers, anchorIds, after, what) => {
+    // Keep the anchor's identity all the way to Vivaldi; a strip index is
+    // useful for the adjacency check but is NOT a move target.
+    const moveNextTo = async (movers, anchorIds, after, what, inside = false) => {
       const ids = strip.map((t) => t.id);
       const aFirst = ids.indexOf(anchorIds[0]);
       const aLast = ids.indexOf(anchorIds[anchorIds.length - 1]);
       const mFirst = ids.indexOf(movers[0]);
       const mLast = ids.indexOf(movers[movers.length - 1]);
       if (after ? mFirst === aLast + 1 : mLast === aFirst - 1) return false; // already there
-      const moverSet = new Set(movers);
-      const sim = ids.filter((id) => !moverSet.has(id));
-      const target = after ? sim.indexOf(anchorIds[anchorIds.length - 1]) + 1 : sim.indexOf(anchorIds[0]);
-      if (target < 0) return false;
-      if (!(await ADAPTER.moveToIndex(movers, target, winId, ws.id))) {
-        console.warn(LOG, "order:", what, "did not land at index", target,
-          "(VivaSync.diagOrder() reports what this build does with an index move)");
+      if (!(await ADAPTER.moveNextTo(movers, anchorIds, after, winId, ws.id, inside))) {
+        throw new Error(`order: ${what} did not land ${after ? "after" : "before"} ${anchorIds}`);
       }
       return true;
     };
@@ -2957,22 +2984,17 @@
         if (anchorId == null || anchorId === id) { settled.add(id); continue; }
         await readStrip();
         if (!byId.has(id) || !byId.has(anchorId)) { settled.add(id); continue; }
-        if (await moveNextTo([id], [anchorId], after, "stack member " + normUrl(tabUrl(byId.get(id))))) {
-          moves++;
-          // Did it stay in the stack? A member moved out of its run would
-          // otherwise be published as a top-level tab, and every peer would
-          // take it out of the stack too.
+        try {
+          if (await moveNextTo([id], [anchorId], after, "stack member " + id, true)) moves++;
+        } catch (err) {
           const back = await chrome.tabs.get(id).catch(() => null);
-          if (gidOf(back) !== gid) {
-            console.warn(LOG, "order: reordering", u.plan.name || gid,
-              "took a member out of the stack — putting it back and leaving that stack's order alone",
-              "(VivaSync.diagOrder() reports what this build does with an index move)");
+          if (mine(back) && gidOf(back) !== gid) {
             try { await ADAPTER.addToStack(id, gid); } catch (e) {
               console.warn(LOG, "could not put it back:", e && e.message);
             }
-            await ADAPTER.awaitStack(run, null);
-            break;
+            await ADAPTER.awaitStack(run, null, 2000, gid);
           }
+          throw err;
         }
         settled.add(id);
       }
@@ -3419,7 +3441,7 @@
               console.warn(LOG, "addToStack did not land for", p.name || gid,
                 "— rebuilding the stack from all", members.length, "members");
               const rebuilt = await ADAPTER.createStack(members);
-              landed = (await ADAPTER.awaitStack(members, null, 2000, rebuilt)) || rebuilt;
+              landed = await ADAPTER.awaitStack(members, null, 2000, rebuilt);
             }
             if (landed) gid = landed; else settled = false;
           }
@@ -3430,7 +3452,7 @@
           // `newGid` is the group the backend just answered with: wait for THAT
           // one, or a set of members that are still together in the group they
           // came from reads as "settled" and the name below lands on it.
-          gid = (await ADAPTER.awaitStack(members, null, 2000, newGid)) || newGid;
+          gid = await ADAPTER.awaitStack(members, null, 2000, newGid);
           if (!gid) settled = false;
           // VIVA-DIAG (verbose): console.debug(LOG, "created stack", p.name || newGid, "members", p.memberIds.length);
         }
@@ -3586,13 +3608,29 @@
         const moves = await applyOrder(orderPlan, ws, winId);
         if (moves) console.debug(LOG, "reconcile", workspaceName, "—", moves, "order move(s)");
       } catch (e) {
+        settled = false;
         console.error(LOG, "reconcile order-phase failed", workspaceName, e);
       }
 
-      // VIVA-DIAG (verbose): post-reconcile final state — uncomment to trace.
-      // const finalLive = liveWorkspaceView(await ADAPTER.tabsInWindow(winId), ws.id);
-      // console.info(LOG, "reconcile", workspaceName, "done. live after: top=" + finalLive.top.length,
-      //   "stacks=" + finalLive.stacks.length);
+      // Pinning or the last positional move can undo an earlier successful
+      // grouping. Verify the stack as it would be published, not just the
+      // group id returned by createStack before these mutations.
+      if (settled && stackPlans.length) {
+        const finalTabs = new Map((await ADAPTER.tabsInWindow(winId)).map(t => [t.id, t]));
+        for (const p of stackPlans) {
+          if (p.memberOrder.length < 2) continue;
+          let group;
+          if (!p.memberOrder.every(id => {
+            const t = finalTabs.get(id), ext = ADAPTER.parseTabExt(t);
+            group ??= ext.group;
+            return ext.group && ext.group === group && ADAPTER.wsKey(ext.workspaceId) === ADAPTER.wsKey(ws.id) &&
+              !!t.pinned === p.pinned;
+          })) {
+            console.warn(LOG, "stack membership or pin did not land:", p.name || p.memberOrder);
+            settled = false;
+          }
+        }
+      }
       return { settled };
     } finally {
       busy = false;
@@ -3748,7 +3786,7 @@
     // scheduled, and the peer will converge to us instead.
     const tabs = await ADAPTER.tabsInWindow(winId);
     const sig = signature(buildSnapshot(tabs, active.id, active.name));
-    if (lastSig.get(active.name) !== sig) {
+    if (!incomplete.has(active.name) && lastSig.get(active.name) !== sig) {
       const n = (pullDefers.get(active.name) || 0) + 1;
       pullDefers.set(active.name, n);
       console.debug(LOG, "defer pull for", active.name, "— unpublished local changes (", n, ")");
@@ -5213,12 +5251,7 @@
         console.log(LOG, "diagMakeStack: stacking tabs", a.id, b.id);
         let res;
         try {
-          res = await vivaldi.tabsPrivate.move({
-            tabIds: [a.id, b.id],
-            target: a.id,
-            tweaks: ["do-not-reparent", "create-new-group", "target-is-tab"],
-            debug: "vivasync.diagMakeStack",
-          });
+          res = { group: await ADAPTER.createStack([a.id, b.id]) };
         } catch (e) {
           console.error(LOG, "diagMakeStack: move threw:", e);
           return { error: String(e) };
@@ -5401,8 +5434,8 @@
         console.log(LOG, "diagPin:", JSON.stringify(out));
         return out;
       },
-      // VIVA-DIAG: what this build does with an INDEX move — the order phase's
-      // one primitive (ADAPTER.moveToIndex). Three throwaway tabs a, b, c go
+      // VIVA-DIAG: what this build does with relative placement — the order
+      // phase's primitive (ADAPTER.moveNextTo). Three throwaway tabs a, b, c go
       // into the anchor's workspace, b+c become a stack, then: a is moved to sit
       // right AFTER the stack, then right BEFORE it, then the whole stack is
       // moved in front of a. Reports where each landed (an index move that is
@@ -5440,24 +5473,17 @@
         await settle();
         const gid = await ADAPTER.createStack([b, c]);
         out.stack = !!(await ADAPTER.awaitStack([b, c], null));
-        // Target in the post-removal frame, exactly as applyOrder computes it.
-        const targetFor = async (movers, anchorId, after) => {
-          const ids = (await strip()).map((t) => t.id).filter((id) => !movers.includes(id));
-          return ids.indexOf(anchorId) + (after ? 1 : 0);
-        };
-        let target = await targetFor([a], c, true);
-        out.afterLanded = await ADAPTER.moveToIndex([a], target, winId, wsId);
+        const stackRun = async () => (await strip()).filter((t) => t.id === b || t.id === c).map((t) => t.id);
+        out.afterLanded = await ADAPTER.moveNextTo([a], await stackRun(), true, winId, wsId);
         await settle();
         out.afterAbsorbed = (await gidOf(a)) != null && (await gidOf(a)) === (await gidOf(b));
-        target = await targetFor([a], b, false);
-        out.beforeLanded = await ADAPTER.moveToIndex([a], target, winId, wsId);
+        out.beforeLanded = await ADAPTER.moveNextTo([a], await stackRun(), false, winId, wsId);
         await settle();
         out.beforeAbsorbed = (await gidOf(a)) != null && (await gidOf(a)) === (await gidOf(b));
         out.keptWorkspace = (await wsOf(a)) === wsKey;
         // The whole run in front of a: b and c in their current strip order.
         const run = (await strip()).filter((t) => t.id === b || t.id === c).map((t) => t.id);
-        target = await targetFor(run, a, false);
-        out.runLanded = await ADAPTER.moveToIndex(run, target, winId, wsId);
+        out.runLanded = await ADAPTER.moveNextTo(run, [a], false, winId, wsId);
         await settle();
         const gb = await gidOf(b), gc = await gidOf(c);
         out.runKeptGroup = gb != null && gb === gc && (gid ? gb === gid : true);
@@ -5469,8 +5495,7 @@
         // nothing else can claim it — what is being measured is whether
         // "do-not-reparent" keeps it in the group at all.
         const runNow = (await strip()).filter((t) => t.id === b || t.id === c).map((t) => t.id);
-        const firstAt = (await strip()).findIndex((t) => t.id === runNow[0]);
-        out.memberReorderLanded = await ADAPTER.moveToIndex([runNow[1]], firstAt, winId, wsId);
+        out.memberReorderLanded = await ADAPTER.moveNextTo([runNow[1]], [runNow[0]], false, winId, wsId, true);
         await settle();
         out.memberReorderKeptGroup = (await gidOf(runNow[1])) === (await gidOf(runNow[0])) &&
           (await gidOf(runNow[1])) != null;

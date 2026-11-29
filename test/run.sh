@@ -39,7 +39,8 @@ done
 
 echo "=============================================================="
 if [ "$fail" -eq 0 ]; then
-  echo "  ALL SUITES PASSED ($pass files)"
+  echo "  OFFLINE SUITES PASSED ($pass files)"
+  echo "  Browser compatibility: run node test/live-receive.js separately."
 else
   echo "  $fail SUITE(S) FAILED: ${failed_files[*]}"
 fi

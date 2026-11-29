@@ -4,12 +4,14 @@ Two layers, with very different trust levels:
 
 - **The offline suite** (`00`–`18`) replaces the browser with in-memory doubles
   and drives `mod/vivasync-mod.js` in plain Node. Fast, deterministic, runs anywhere.
-  It proves the *logic* is right — it cannot prove Vivaldi behaves as modelled.
-- **`cdp.js`** talks to a real running Vivaldi. Slower and manual, but it is the
-  only thing that validates the assumptions the doubles are built on.
+  It tests engine rules under the model's assumptions.
+- **`live-receive.js`** launches real Vivaldi with a fresh temporary profile,
+  injects the checkout, delivers peer notes, and checks the native tab strip
+  and the receiver's acknowledgement. **`cdp.js`** is the manual diagnostic
+  tool for an already running browser.
 
-Trust the offline suite for regressions; trust `cdp.js` for "does this Vivaldi
-build still work this way".
+Run the live test after a Vivaldi update. The offline suite cannot tell that
+a private API changed its meaning or stopped accepting an argument.
 
 Requirement numbers (R…) and failure entries (F…) below refer to
 [`docs/SPEC.md`](../docs/SPEC.md); invariant numbers refer to "Reconcile
@@ -21,7 +23,8 @@ No dependencies, no `npm install`. Node ≥ 18 (`cdp.js` needs ≥ 22 for the
 built-in `WebSocket`).
 
 ```bash
-./test/run.sh          # everything
+./test/run.sh          # all offline tests
+node test/live-receive.js       # real receiver (Linux, Vivaldi, Node >= 22)
 ./test/run.sh 03       # just the regression suite
 node test/03-regressions.js    # a single file, full output
 ```
@@ -94,15 +97,11 @@ So this file tests the harness, not the mod:
   volatile, which means never *close* it, not never move it. The completion
   fires `onUpdated` with `status` only, never a `url`, so it does not restart a
   tab's URL quiet period.
-- `tabsPrivate.move` with a **numeric target** is an **index move** (bundle.js's
-  own `moveToIndex`): post-removal frame like `chrome.tabs.move`, movers keep
-  their relative order and their group, the workspace named in the call is
-  kept, `chrome.tabs.onMoved` fires once per moved tab, and a `move` op is
-  logged. A tab target needs the `target-is-tab` tweak; a numeric target that
-  happens to equal a tab id is still an index. `env.moveTab(id, index)` /
-  `env.moveTabs(ids, index)` are the user dragging. Whether a real build absorbs
-  a top-level tab that lands at a stack's edge is NOT modelled (unverified;
-  `VivaSync.diagOrder()`).
+- `tabsPrivate.move` accepts an identity as its target. An unknown index
+  returns a resolved failure and the obsolete `target-is-tab` tweak throws.
+  The order phase places units `above`/`below` an anchor and addresses a whole
+  stack by its group id. `env.moveTab(id, index)` / `env.moveTabs(ids, index)`
+  are separate: they model the user's drag.
 - `tabsPrivate.move` **un-pins a tab it repositions** (logged as an
   `unpin-by-move` op). Modelled pessimistically and listed under `unverified` in
   the fixture: the pinned strip is at the front of the tab bar and
@@ -743,6 +742,15 @@ notes event), `navigate(id, url[, status])` (a tab changing address, firing
 only thing standing between you and a suite that passes over broken code.
 
 ## Testing against a real browser
+
+`node test/live-receive.js` starts its own Linux browser on loopback with Sync
+disabled, serves local test pages, and removes the profile on exit. Set
+`VIVALDI_BIN` to test a different build. It checks what happens **after a
+peer note arrives**, including order, name, group membership, pins and the
+resulting note's origin/version. It does not need a Sync account or your
+existing profile. A failing assertion exits nonzero.
+
+For manual inspection of an existing profile:
 
 ```bash
 vivaldi --user-data-dir="$HOME/.config/vivaldi" --remote-debugging-port=9222 \

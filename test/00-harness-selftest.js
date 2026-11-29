@@ -113,7 +113,7 @@ const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "viv
   const sC = env.addTab({ url: "https://s3.example/", ws: env.WS.WORK });
   const grp = await vivaldi.tabsPrivate.move({
     tabIds: [sA.id, sB.id, sC.id], target: sA.id,
-    tweaks: ["do-not-reparent", "create-new-group", "target-is-tab"],
+    tweaks: ["do-not-reparent", "create-new-group"],
   });
   ok("tabsPrivate.move({create-new-group}) returns the backend-assigned id",
      grp && typeof grp.group === "string", JSON.stringify(grp));
@@ -220,7 +220,7 @@ const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "viv
   let threw = null;
   try {
     await vivaldi.tabsPrivate.move({
-      tabIds: [sA.id], target: sB.id, tweaks: ["group-follows-target"],
+      tabIds: [sA.id], target: sB.id, tweaks: ["target-is-tab"],
     });
   } catch (e) { threw = e; }
   ok("tabsPrivate.move REJECTS a tweak outside the real vocabulary",
@@ -276,22 +276,19 @@ const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "viv
      gidOf(j3) === null && gidOf(sA) !== null, [gidOf(j3), gidOf(sA)].join(","));
   await chrome.tabs.remove([j3.id]);
 
-  // INDEX moves — the order phase's primitive, bundle.js's own moveToIndex: a
-  // non-negative numeric target WITHOUT "target-is-tab" is a strip index in the
-  // post-removal frame (chrome.tabs.move semantics), the movers keep their
-  // relative order and their group under "do-not-reparent", the workspace named
-  // in the call is kept, and chrome.tabs.onMoved fires once per moved tab. A
-  // numeric target that happens to equal a tab id is still an index, not a
-  // tab to stack onto.
+  // The 8.3 backend targets identities. An unresolved index must be a
+  // resolved failure with no side effects; above/below targets really move.
   const p1 = env.addTab({ url: "https://p1.example/", ws: env.WS.WORK });
   const p2 = env.addTab({ url: "https://p2.example/", ws: env.WS.WORK });
   let movedEvents = [];
   chrome.tabs.onMoved.addListener((id, info) => movedEvents.push({ id, ...info }));
   const p1Index = p1.index;
+  const rejected = await vivaldi.tabsPrivate.move({ tabIds: [p2.id], target: 0, tweaks: ["do-not-reparent"] });
+  ok("a strip index is not a target", rejected.success === false && movedEvents.length === 0);
   await vivaldi.tabsPrivate.move({
-    tabIds: [p2.id], target: p1Index, windowId: 1, workspaceId: env.WS.WORK, tweaks: ["do-not-reparent"],
+    tabIds: [p2.id], target: p1.id, windowId: 1, workspaceId: env.WS.WORK, tweaks: ["do-not-reparent", "above"],
   });
-  ok("a numeric target is a strip index: the tab lands there and the anchor shifts right",
+  ok("a numeric tab id is an anchor: the tab lands above it and the anchor shifts right",
      p2.index === p1Index && p1.index === p1Index + 1, `p2=${p2.index} p1=${p1.index}`);
   ok("...and chrome.tabs.onMoved fires for it, once",
      movedEvents.length === 1 && movedEvents[0].id === p2.id && movedEvents[0].toIndex === p1Index,
@@ -300,7 +297,8 @@ const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "viv
   // Whole run to the very front: three tabs, one call, group intact, order kept.
   const runBefore = env.TABS.filter((t) => gidOf(t) === grp.group).map((t) => t.id);
   await vivaldi.tabsPrivate.move({
-    tabIds: runBefore, target: 0, windowId: 1, workspaceId: env.WS.WORK, tweaks: ["do-not-reparent"],
+    extIds: [grp.group], target: JSON.parse(env.TABS[0].vivExtData).ext_id, windowId: 1,
+    workspaceId: env.WS.WORK, tweaks: ["do-not-reparent", "above", "strip-up"],
   });
   const runAfter = env.TABS.slice(0, runBefore.length).map((t) => t.id);
   ok("a whole run moved in one call lands contiguous, in order, group intact",
@@ -308,16 +306,6 @@ const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "viv
        runBefore.every((id) => gidOf(env.TABS.find((t) => t.id === id)) === grp.group),
      `${JSON.stringify(runBefore)} -> ${JSON.stringify(runAfter)}`);
   ok("...one onMoved per moved tab", movedEvents.length === runBefore.length, String(movedEvents.length));
-  // Post-removal frame: moving the FIRST tab to index 1 swaps it with the second.
-  const first = env.TABS[0], second = env.TABS[1];
-  await vivaldi.tabsPrivate.move({ tabIds: [first.id], target: 1, windowId: 1, tweaks: ["do-not-reparent"] });
-  ok("the target index is in the post-removal frame (chrome.tabs.move semantics)",
-     env.TABS[0] === second && env.TABS[1] === first, env.TABS.slice(0, 2).map((t) => t.id).join(","));
-  // A numeric target equal to a tab id, without "target-is-tab", is still an index.
-  const decoy = env.addTab({ url: "https://decoy.example/", ws: env.WS.WORK });
-  await vivaldi.tabsPrivate.move({ tabIds: [p2.id], target: decoy.id, windowId: 1, tweaks: ["do-not-reparent"] });
-  ok("a numeric target equal to some tab's id is an index, not that tab",
-     gidOf(p2) === null && p2.index === Math.min(decoy.id, env.TABS.length - 1), `p2.index=${p2.index} decoy.id=${decoy.id}`);
   // Reordering a member INSIDE its own run keeps it in the stack: the target
   // sits between two members of the same group, and "do-not-reparent" leaves
   // membership alone. This is the in-stack order phase's one move.
@@ -325,8 +313,8 @@ const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "viv
   const lastMember = env.TABS.find((t) => t.id === runIds[runIds.length - 1]);
   const firstMemberIndex = env.TABS.find((t) => t.id === runIds[0]).index;
   await vivaldi.tabsPrivate.move({
-    tabIds: [lastMember.id], target: firstMemberIndex, windowId: 1,
-    workspaceId: env.WS.WORK, tweaks: ["do-not-reparent"],
+    tabIds: [lastMember.id], target: runIds[0], windowId: 1,
+    workspaceId: env.WS.WORK, tweaks: ["do-not-reparent", "above", "strip-down"],
   });
   await env.sleep(200);
   ok("a member reordered inside its own run stays in the stack",
@@ -375,7 +363,7 @@ const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "viv
   movedEvents = [];
   env.moveTab(p1.id, 0);
   ok("env.moveTab places the tab and fires onMoved", env.TABS[0] === p1 && movedEvents.length === 1, String(movedEvents.length));
-  await chrome.tabs.remove([p1.id, p2.id, decoy.id]);
+  await chrome.tabs.remove([p1.id, p2.id]);
 
   // Which tab is active decides whether a new tab gets swallowed by a stack, so
   // any test that cares about grouping has to say. env.activate is how.
@@ -415,14 +403,14 @@ const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "viv
 
   // --- 2. surface comparison against the real browser -----------------------
   const stubNotes = Object.keys(vivaldi.notes).sort();
-  const missingNotes = (fixture.notesApi || []).filter((k) => !stubNotes.includes(k));
+  const stubOnly = stubNotes.filter((k) => !fixture.notesApi.includes(k));
   // Only the members the mod actually uses need to exist in the stub.
   const usedByMod = ["getTree", "get", "create", "update", "remove", "onChanged", "onCreated"];
   const missingUsed = usedByMod.filter((k) => !stubNotes.includes(k));
   ok("stub implements every vivaldi.notes member the mod uses", missingUsed.length === 0,
      missingUsed.join(",") || "none missing");
   ok("fixture's vivaldi.notes surface is still a superset of the stub's",
-     missingNotes.length >= 0, `real-only members: ${missingNotes.join(",") || "none"}`);
+     stubOnly.length === 0, `stub-only members: ${stubOnly.join(",") || "none"}`);
 
   // Workspace list entries must carry the fields the adapter reads.
   const wsEntry = (await new Promise((res) => vivaldi.prefs.get("vivaldi.workspaces.list", res)))[0];

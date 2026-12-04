@@ -54,7 +54,7 @@
   // Debug window, the startup log line and VivaSync.introspect()). Bump it
   // here and nowhere else — there is no build step to stamp it from.
   const NAME = "VivaSync";
-  const VERSION = "0.17.3";
+  const VERSION = "0.18.0";
   const FOLDER = "VivaSync"; // notes folder holding every sync document
   const CONFIG_TITLE = "sync.config";
   const STARTED_AT = Date.now();
@@ -1249,6 +1249,20 @@
     async moveNextTo(movers, anchors, after, winId, workspaceId, inside = false) {
       const get = async (id) => this.parseTabExt(await chrome.tabs.get(id));
       const from = await get(movers[0]), to = await get(anchors[0]);
+      // A lower-strip move changes only the sequence inside one physical run.
+      // In particular, pinned members must stay pinned and the stack must keep
+      // its place among the other pinned units. Never unpin to reorder it.
+      const before = inside ? (await this.tabsInWindow(winId)).sort((a, b) => a.index - b.index) : null;
+      let memberIds, pin;
+      if (inside) {
+        if (!from.group || from.group !== to.group) return false;
+        const run = before.filter(t => this.parseTabExt(t).group === from.group);
+        memberIds = new Set(run.map(t => t.id));
+        pin = run[0]?.pinned;
+        if (run.length < 2 || !run.every((t, i) => t.index === run[0].index + i &&
+            t.pinned === pin && this.wsKey(this.parseTabExt(t).workspaceId) === this.wsKey(workspaceId)) ||
+            ![...movers, ...anchors].every(id => memberIds.has(id))) return false;
+      }
       const source = movers.length > 1 ? from.group : from.ext_id;
       const target = anchors.length > 1 ? to.group : to.ext_id;
       if (!source || !target || source === target) return false;
@@ -1256,6 +1270,12 @@
         tweaks: ["do-not-reparent", after ? "below" : "above", inside ? "strip-down" : "strip-up"],
         debug: "vivasync.moveNextTo" });
       const tabs = (await this.tabsInWindow(winId)).sort((a, b) => a.index - b.index);
+      if (inside && (tabs.length !== before.length || !tabs.every((t, i) => {
+        if (!memberIds.has(before[i].id)) return t.id === before[i].id;
+        const ext = this.parseTabExt(t);
+        return memberIds.has(t.id) && t.pinned === pin && ext.group === from.group &&
+          this.wsKey(ext.workspaceId) === this.wsKey(workspaceId);
+      }))) return false;
       const anchor = tabs.findIndex((t) => t.id === (after ? anchors.at(-1) : anchors[0]));
       const start = after ? anchor + 1 : anchor - movers.length;
       return anchor >= 0 && movers.every((id, i) => {
@@ -1603,11 +1623,12 @@
   //
   // ORDER: the sequence of UNPINNED top-level items (tabs and stacks, a stack at
   // its first member) is compared, and so is the member sequence of each
-  // unpinned stack — the order phase of applyDesired reproduces both, so a
+  // stack, pinned or not — the order phase of applyDesired reproduces both, so a
   // peer's reorder must arrive as a state that out-ranks ours, and a reorder
   // here must be a change worth publishing. What stays order-insensitive is
-  // the pinned strip alone (pinned stacks included): the mod never moves a
-  // pinned tab, and pinning already puts it at the front. An order nothing
+  // placement of units in the pinned strip: a pinned tab or whole pinned stack
+  // is never repositioned there. A stack's internal sequence is independent of
+  // its place in that strip. An order nothing
   // reproduces cannot be compared — an order-only difference would look like
   // unpublished local news for ever and invariant 4 would defer every pull.
   // What makes the sequence safe to compare is not only that it is reproduced
@@ -1638,14 +1659,9 @@
         if (i.pinned) pinned.push(JSON.stringify(["p", normUrl(i.url)]));
         else sequence.push(JSON.stringify(["t", normUrl(i.url)]));
       } else if (i.pinned) {
-        // A PINNED stack is part of the pinned strip, and the strip is compared
-        // order-insensitively because nothing here reproduces its order — the
-        // mod never moves a pinned tab. Its members are sorted for the same
-        // reason: the order phase leaves a pinned stack alone, so an order-only
-        // difference inside one would otherwise read as unpublished local news
-        // for ever and defer every pull (invariant 4).
+        // Placement among pinned units is not compared; member order IS.
         pinned.push(JSON.stringify(["ps", i.name || null, normStackColor(i.color),
-          (i.tabs || []).map((x) => normUrl(x.url)).sort()]));
+          (i.tabs || []).map((x) => normUrl(x.url))]));
       } else {
         sequence.push(JSON.stringify(["s", i.name || null, normStackColor(i.color),
           (i.tabs || []).map((x) => normUrl(x.url))]));
@@ -2871,13 +2887,13 @@
   //     gesture, and "do-not-reparent" is not relied on to prevent it;
   //   - the strip is re-read before every move rather than simulated, because
   //     the browser may reposition more than what was asked;
-  //   - the pinned strip is left alone: the pin phase already put those tabs at
-  //     the front, and their order is not compared (signature);
+  //   - pinned units keep their placement in the upper strip; the lower-strip
+  //     pass orders members inside both pinned and ordinary stacks;
   //   - a tab no document speaks for (loading and unknown, blank, excepted) is
   //     never moved and simply keeps its place.
   // A failed placement aborts this order pass. The caller holds publication
   // and schedules a bounded re-apply. Returns the number of successful moves.
-  async function applyOrder(orderPlan, ws, winId) {
+  async function applyOrder(orderPlan, stackPlans, ws, winId) {
     const wsKey = ADAPTER.wsKey(ws.id);
     let strip = [], byId = new Map();
     const readStrip = async () => {
@@ -2959,18 +2975,18 @@
     // absorption hazard the rules above are written around cannot arise: the
     // tab lands surrounded by its own run. What is not certain is that
     // "do-not-reparent" keeps it in the group on every build, so each move is
-    // verified — a member that left its run is put back with addToStack and the
-    // rest of that stack's reordering is abandoned for this round.
-    for (const u of orderPlan) {
-      if (u.kind !== "stack" || (u.plan.memberOrder || []).length < 2) continue;
+    // verified — a failed move holds publication and leaves the apply pending.
+    // stackPlans includes pinned stacks, independently of the upper-strip plan.
+    for (const plan of stackPlans) {
+      if ((plan.memberOrder || []).length < 2) continue;
       await readStrip();
-      const gid = gidOfPlan(u.plan);
+      const gid = gidOfPlan(plan);
       if (gid == null) continue;
       let run = runOf(gid);
       if (run.length < 2) continue;
       // Document order first; a member the document does not name (the user
       // just dragged one in here) keeps its relative tail position.
-      const want = u.plan.memberOrder.filter((id) => run.includes(id));
+      const want = plan.memberOrder.filter((id) => run.includes(id));
       for (const id of run) if (!want.includes(id)) want.push(id);
       const rank = new Map(want.map((id, i) => [id, i]));
       const keep = lisSet(run.map((id) => rank.get(id)));
@@ -3362,8 +3378,8 @@
             colorClaimed: wantColor !== undefined || !!(liveStack && liveStack.color),
           };
           stackPlans.push(plan);
-          // A pinned stack is not ordered: it lives in the pinned strip, whose
-          // order nothing here reproduces and the signature does not compare.
+          // Upper-strip placement excludes pinned stacks. Their member order
+          // is applied separately from stackPlans, after pins have settled.
           if (!wantPin) orderPlan.push({ kind: "stack", plan });
         }
        } catch (e) {
@@ -3605,7 +3621,7 @@
       // After the pin phase, because pinning moves a tab to the front of the
       // strip and the indices below have to be final. See applyOrder.
       try {
-        const moves = await applyOrder(orderPlan, ws, winId);
+        const moves = await applyOrder(orderPlan, stackPlans, ws, winId);
         if (moves) console.debug(LOG, "reconcile", workspaceName, "—", moves, "order move(s)");
       } catch (e) {
         settled = false;
@@ -3627,6 +3643,13 @@
               !!t.pinned === p.pinned;
           })) {
             console.warn(LOG, "stack membership or pin did not land:", p.name || p.memberOrder);
+            settled = false;
+          }
+          const ids = new Set(p.memberOrder);
+          const actual = [...finalTabs.values()].filter(t => ids.has(t.id))
+            .sort((a, b) => a.index - b.index).map(t => t.id);
+          if (actual.length !== p.memberOrder.length || actual.some((id, i) => id !== p.memberOrder[i])) {
+            console.warn(LOG, "stack member order did not land:", p.name || p.memberOrder);
             settled = false;
           }
         }

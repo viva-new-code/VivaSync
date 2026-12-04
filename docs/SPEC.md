@@ -227,15 +227,15 @@ never queued with a snapshot taken before the wait (see R2.2.4, invariant 3).
 
     **The sequence is synchronized state.** The order of the *unpinned*
     top-level items — tabs and stacks, a stack at its first member — and the
-    order of the members inside each unpinned stack are part of the
+    order of the members inside every stack, pinned or unpinned, are part of the
     workspace's state: a reorder alone is a change worth publishing (it is in
     the change signature), and the peers reproduce it in place (R2.2.2b). So
     opening a link inside a stack, or dragging one member past another,
     replicates like any other change. One order is carried in the document and
-    deliberately **not** synchronized: the order of the **pinned strip**,
-    including the members of a pinned stack and its place among the pinned
-    tabs. The mod never moves a pinned tab, and pinning already places it at
-    the front of the bar.
+    deliberately **not** synchronized: the placement of top-level pinned tabs
+    and whole pinned stacks among one another in the **pinned strip**. A pinned
+    stack's internal member sequence is synchronized independently of that
+    placement, using lower-strip moves that preserve pins, group and workspace.
   - **R2.1.1.3.** A document contains exactly `workspace`, `items`, `origin`,
     `version` and `timestamp`. A note whose JSON lacks any of `workspace`,
     `origin`, `version` or `items` is **not a sync document**: it is dropped at
@@ -562,7 +562,7 @@ that workspace is being reconciled.
   > predicting what each move did to the flag, changes only what differs, and
   > reads back once more to log a refusal or a tab that left the workspace.
   >
-  > **Note (a pinned tab is never moved — unless it landed in a stack):** a tab
+  > **Note (top-level pinned tabs are not repositioned):** a tab
   > the document wants pinned and that does not exist here is created
   > **pinned**, takes its workspace from create-time `vivExtData` (the
   > update-time write is a no-op; the create-time one is honoured), and is not
@@ -639,14 +639,19 @@ that workspace is being reconciled.
   > never applies it. (See F13 for the design these rules came from.)
   >
   > **Note (members inside a stack):** after the units are in order, the
-  > members of each stack are put into the document's member sequence the same
-  > way, by moving one member at a time **inside its own run**. That target
+  > members of each stack, pinned or unpinned, are put into the document's member
+  > sequence the same way, by moving one member at a time **inside its own run**.
+  > This pass uses all stack plans, separately from upper-strip placement, which
+  > excludes pinned units. A pinned stack is never unpinned to reorder it. The target
   > lies between two members of the same group, so the absorption hazard above
   > cannot arise; what is not certain is that `do-not-reparent` keeps the tab
   > in the group on every build, so **every such move is verified** — a member
-  > that left its run is put back with `addToStack` and that stack's reordering
-  > is abandoned for the round. A member the document does not name keeps its
-  > relative position at the end of the run.
+  > that left its run is put back with `addToStack`, and a failed placement holds
+  > publication under R2.2.2's pending-apply rules. Lower-strip moves must retain
+  > the run's pins, group, workspace and occupied strip positions, and leave
+  > outside tabs in place. The final planned member sequence is checked before
+  > publication. A member the document does not name keeps its relative position
+  > at the end of the run.
   >
   > **Note (identity, not addresses — and a newborn is loading):** the phase is
   > driven by an **order plan** the create phase builds, one entry per desired
@@ -660,7 +665,7 @@ that workspace is being reconciled.
   > tab is harmless — volatility is about closing and publishing, not
   > position.
   >
-  > **Note (what is left alone):** the pinned strip, and any tab no document
+  > **Note (what is left alone):** top-level pinned unit placement, and any tab no document
   > speaks for — a loading tab the document does not name, an empty new tab, an
   > excepted address — which simply keeps its place. An unsuccessful placement
   > is logged and holds publication as in R2.2.2. `VivaSync.diagOrder()` tests
@@ -696,11 +701,11 @@ that workspace is being reconciled.
   deferred, as R2.2 describes.)
 
   **The change signature** compares the **sequence** of unpinned top-level
-  items and of each unpinned stack's members (R2.2.2b reproduces both, so a
+  items and of every stack's members, pinned or unpinned (R2.2.2b reproduces both, so a
   reorder is a change like any other), each stack's **name** and **colour**,
   and each top-level tab's and stack's **pin state**; it is order-insensitive
-  over the pinned strip alone (pinned stacks included, compared by name, colour
-  and member set), which nothing reproduces. It excludes titles, timestamps and
+  over the placement of pinned units alone (pinned stacks are compared by name,
+  colour and ordered member sequence). It excludes titles, timestamps and
   provenance. An order that were compared but not reproduced would look like
   unpublished local news for ever and defer every pull; what makes the
   sequence safe to compare is R2.2.2b together with the acknowledgement rule
@@ -1148,6 +1153,15 @@ Code comments refer to them by number.
   (Operational notes).
 
 ### Tab order
+
+- **F20. Excluding pinned-stack member order with pinned-unit placement.** A
+  blanket rule against moving pinned tabs also excluded a stack's internal
+  sequence: dragging members was signature-invisible, and extending or rebuilding
+  a pinned stack could leave it in kept-then-added order. *Replaced by* independent
+  upper-strip placement and lower-strip member passes (R2.2.2b). Pinned units
+  retain local placement; members use tab external ids and `strip-down`, preserving
+  pin, group, workspace and the run's position. Both signature and final apply
+  verification compare their sequence.
 
 - **F19. Treating a numeric private move target as a strip index.** On
   Vivaldi 8.3.4191.47 the number identifies a *tab*. A missing target returns

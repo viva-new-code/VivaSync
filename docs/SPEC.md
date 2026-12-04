@@ -225,17 +225,17 @@ never queued with a snapshot taken before the wait (see R2.2.4, invariant 3).
     and read — as a top-level pinned tab beside the stack, on every device,
     which is the repair as well as the rule.
 
-    **The sequence is synchronized state.** The order of the *unpinned*
-    top-level items — tabs and stacks, a stack at its first member — and the
+    **The sequence is synchronized state.** The order of pinned top-level items
+    and of unpinned top-level items — tabs and stacks, a stack at its first member — and the
     order of the members inside every stack, pinned or unpinned, are part of the
     workspace's state: a reorder alone is a change worth publishing (it is in
     the change signature), and the peers reproduce it in place (R2.2.2b). So
     opening a link inside a stack, or dragging one member past another,
-    replicates like any other change. One order is carried in the document and
-    deliberately **not** synchronized: the placement of top-level pinned tabs
-    and whole pinned stacks among one another in the **pinned strip**. A pinned
-    stack's internal member sequence is synchronized independently of that
-    placement, using lower-strip moves that preserve pins, group and workspace.
+    replicates like any other change. The two top-level sequences are applied
+    independently: Vivaldi keeps pinned items in its native pinned section, and
+    the mod only reorders items within their own section. Document interleaving
+    across pin states does not override that boundary. Internal member order
+    uses lower-strip moves that preserve pins, group and workspace.
   - **R2.1.1.3.** A document contains exactly `workspace`, `items`, `origin`,
     `version` and `timestamp`. A note whose JSON lacks any of `workspace`,
     `origin`, `version` or `items` is **not a sync document**: it is dropped at
@@ -433,7 +433,7 @@ that workspace is being reconciled.
 > document — a plain whole-document apply would close them. The browser fires
 > the move's tab events (and so arms a write) *before* the switch is handled,
 > and sometimes no switch is observed at all; the provenance check above covers
-> every ordering. (See F21.)
+> every ordering. (See F5.)
 
 - **R2.2.1.** Delete from the live workspace all tabs and stacks not present in
   the newest document (tabs by `(container, url)`; stacks matched by
@@ -562,7 +562,7 @@ that workspace is being reconciled.
   > predicting what each move did to the flag, changes only what differs, and
   > reads back once more to log a refusal or a tab that left the workspace.
   >
-  > **Note (top-level pinned tabs are not repositioned):** a tab
+  > **Note (new pinned tabs avoid workspace-positioning moves):** a tab
   > the document wants pinned and that does not exist here is created
   > **pinned**, takes its workspace from create-time `vivExtData` (the
   > update-time write is a no-op; the create-time one is honoured), and is not
@@ -612,8 +612,8 @@ that workspace is being reconciled.
   > the pin is then lost on the peers rather than restored — the
   > whole-document price of not having per-field clocks. (See F10.)
 
-- **R2.2.2b.** Put the workspace's **units** — an unpinned top-level tab, or an
-  unpinned stack — into the document's sequence, **last of all** (after the pin
+- **R2.2.2b.** Put the workspace's **units** — a top-level tab or whole stack —
+  into their pinned or unpinned document subsequence, **last of all** (after the pin
   phase, whose moves to the front of the strip must be over before indices
   are read) and with the **fewest moves**: the units already in increasing
   document order stay where they are (longest increasing subsequence), and
@@ -623,6 +623,14 @@ that workspace is being reconciled.
   `above` or `below` another. Use `strip-up` for whole units and `strip-down`
   for members, check the move result, and verify the landing. The strip is
   **re-read before every move** rather than simulated.
+
+  > **Note (pinned units):** pinned and unpinned units have separate placement
+  > passes, each using anchors of the same pin state in the same workspace.
+  > Vivaldi owns the pinned section's placement; no cross-section anchor or
+  > unpin/reorder/repin workaround is used. Whole pinned stacks move by group
+  > external ID, with pins, membership, workspace and member order preserved.
+  > Other tabs retain their relative order. The observed section sequence is
+  > verified before proceeding; failure holds publication under R2.2.2.
 
   > **Note (the placement rules):** a stack moves as **one run**, every member
   > in one call, never a member on its own (a member moved alone leaves its
@@ -641,8 +649,8 @@ that workspace is being reconciled.
   > **Note (members inside a stack):** after the units are in order, the
   > members of each stack, pinned or unpinned, are put into the document's member
   > sequence the same way, by moving one member at a time **inside its own run**.
-  > This pass uses all stack plans, separately from upper-strip placement, which
-  > excludes pinned units. A pinned stack is never unpinned to reorder it. The target
+  > This pass uses all stack plans, separately from upper-strip placement.
+  > A pinned stack is never unpinned to reorder it. The target
   > lies between two members of the same group, so the absorption hazard above
   > cannot arise; what is not certain is that `do-not-reparent` keeps the tab
   > in the group on every build, so **every such move is verified** — a member
@@ -665,7 +673,7 @@ that workspace is being reconciled.
   > tab is harmless — volatility is about closing and publishing, not
   > position.
   >
-  > **Note (what is left alone):** top-level pinned unit placement, and any tab no document
+  > **Note (what is left alone):** any tab no document
   > speaks for — a loading tab the document does not name, an empty new tab, an
   > excepted address — which simply keeps its place. An unsuccessful placement
   > is logged and holds publication as in R2.2.2. `VivaSync.diagOrder()` tests
@@ -700,12 +708,11 @@ that workspace is being reconciled.
   remote that out-ranks the held state by version is merged instead of
   deferred, as R2.2 describes.)
 
-  **The change signature** compares the **sequence** of unpinned top-level
-  items and of every stack's members, pinned or unpinned (R2.2.2b reproduces both, so a
+  **The change signature** compares the **sequence** of pinned top-level items,
+  of unpinned top-level items, and of every stack's members (R2.2.2b reproduces these, so a
   reorder is a change like any other), each stack's **name** and **colour**,
-  and each top-level tab's and stack's **pin state**; it is order-insensitive
-  over the placement of pinned units alone (pinned stacks are compared by name,
-  colour and ordered member sequence). It excludes titles, timestamps and
+  and each top-level tab's and stack's **pin state**. Cross-section interleaving
+  is not compared: Vivaldi keeps pins in their native section. It excludes titles, timestamps and
   provenance. An order that were compared but not reproduced would look like
   unpublished local news for ever and defer every pull; what makes the
   sequence safe to compare is R2.2.2b together with the acknowledgement rule
@@ -1154,12 +1161,19 @@ Code comments refer to them by number.
 
 ### Tab order
 
+- **F21. Ignoring the order of pinned top-level units.** Sorting pinned-unit
+  signatures and omitting pins from the upper-strip plan made user drags invisible
+  and kept devices at different orders. *Replaced by* independent pinned and
+  unpinned subsequences, both signature-sensitive and minimally reordered with
+  relative external-ID moves (R2.2.2b). Same-pin anchors preserve Vivaldi's native
+  pinned section; whole stacks move as groups with pins and member order checked.
+
 - **F20. Excluding pinned-stack member order with pinned-unit placement.** A
   blanket rule against moving pinned tabs also excluded a stack's internal
   sequence: dragging members was signature-invisible, and extending or rebuilding
   a pinned stack could leave it in kept-then-added order. *Replaced by* independent
-  upper-strip placement and lower-strip member passes (R2.2.2b). Pinned units
-  retain local placement; members use tab external ids and `strip-down`, preserving
+  upper-strip placement and lower-strip member passes (R2.2.2b). Members use
+  tab external ids and `strip-down`, preserving
   pin, group, workspace and the run's position. Both signature and final apply
   verification compare their sequence.
 

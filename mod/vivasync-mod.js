@@ -1247,12 +1247,14 @@
     // its tabIds individually can dissolve the stack. Use the GROUP ext id
     // for the whole unit on either side, and tab ext ids on the member strip.
     async moveNextTo(movers, anchors, after, winId, workspaceId, inside = false) {
-      const get = async (id) => this.parseTabExt(await chrome.tabs.get(id));
-      const from = await get(movers[0]), to = await get(anchors[0]);
+      const fromTab = await chrome.tabs.get(movers[0]), toTab = await chrome.tabs.get(anchors[0]);
+      const from = this.parseTabExt(fromTab), to = this.parseTabExt(toTab);
+      const pinnedMove = !inside && (fromTab.pinned || toTab.pinned);
       // A lower-strip move changes only the sequence inside one physical run.
       // In particular, pinned members must stay pinned and the stack must keep
       // its place among the other pinned units. Never unpin to reorder it.
-      const before = inside ? (await this.tabsInWindow(winId)).sort((a, b) => a.index - b.index) : null;
+      const before = inside || pinnedMove ? (await this.tabsInWindow(winId))
+        .map(t => ({ ...t })).sort((a, b) => a.index - b.index) : null;
       let memberIds, pin;
       if (inside) {
         if (!from.group || from.group !== to.group) return false;
@@ -1262,6 +1264,18 @@
         if (run.length < 2 || !run.every((t, i) => t.index === run[0].index + i &&
             t.pinned === pin && this.wsKey(this.parseTabExt(t).workspaceId) === this.wsKey(workspaceId)) ||
             ![...movers, ...anchors].every(id => memberIds.has(id))) return false;
+      }
+      if (pinnedMove) {
+        // Only reorder within the pinned section. A stack is a whole group
+        // on either side of the move; never unpin or use a member as its unit.
+        const wholePinnedUnit = (ids, group) => {
+          const unit = before.filter(t => ids.includes(t.id));
+          return unit.length === ids.length && unit.every(t => t.pinned &&
+            this.parseTabExt(t).group === group &&
+            this.wsKey(this.parseTabExt(t).workspaceId) === this.wsKey(workspaceId)) &&
+            (!group || before.filter(t => this.parseTabExt(t).group === group).length === ids.length);
+        };
+        if (!wholePinnedUnit(movers, from.group) || !wholePinnedUnit(anchors, to.group)) return false;
       }
       const source = movers.length > 1 ? from.group : from.ext_id;
       const target = anchors.length > 1 ? to.group : to.ext_id;
@@ -1276,6 +1290,16 @@
         return memberIds.has(t.id) && t.pinned === pin && ext.group === from.group &&
           this.wsKey(ext.workspaceId) === this.wsKey(workspaceId);
       }))) return false;
+      if (pinnedMove) {
+        const live = new Map(tabs.map(t => [t.id, t]));
+        const moverIds = new Set(movers);
+        const outside = tabs.filter(t => !moverIds.has(t.id));
+        if (tabs.length !== before.length || !before.every(t => {
+          const back = live.get(t.id), ext = this.parseTabExt(t), now = this.parseTabExt(back);
+          return back && back.pinned === t.pinned && now.group === ext.group &&
+            this.wsKey(now.workspaceId) === this.wsKey(ext.workspaceId);
+        }) || before.filter(t => !moverIds.has(t.id)).some((t, i) => outside[i]?.id !== t.id)) return false;
+      }
       const anchor = tabs.findIndex((t) => t.id === (after ? anchors.at(-1) : anchors[0]));
       const start = after ? anchor + 1 : anchor - movers.length;
       return anchor >= 0 && movers.every((id, i) => {
@@ -1621,14 +1645,14 @@
   // Normalised, so a cosmetic URL flap (trailing slash, www., redirect to the
   // canonical host) is not mistaken for a change worth republishing.
   //
-  // ORDER: the sequence of UNPINNED top-level items (tabs and stacks, a stack at
-  // its first member) is compared, and so is the member sequence of each
+  // ORDER: pinned and unpinned top-level sequences are compared independently
+  // (a stack is at its first member), and so is the member sequence of each
   // stack, pinned or not — the order phase of applyDesired reproduces both, so a
   // peer's reorder must arrive as a state that out-ranks ours, and a reorder
-  // here must be a change worth publishing. What stays order-insensitive is
-  // placement of units in the pinned strip: a pinned tab or whole pinned stack
-  // is never repositioned there. A stack's internal sequence is independent of
-  // its place in that strip. An order nothing
+  // here must be a change worth publishing. Vivaldi controls placement of the
+  // pinned section before the unpinned section; moves only order units within
+  // their own section. A stack's internal sequence is independent of its place
+  // in that section. An order nothing
   // reproduces cannot be compared — an order-only difference would look like
   // unpublished local news for ever and invariant 4 would defer every pull.
   // What makes the sequence safe to compare is not only that it is reproduced
@@ -1659,7 +1683,7 @@
         if (i.pinned) pinned.push(JSON.stringify(["p", normUrl(i.url)]));
         else sequence.push(JSON.stringify(["t", normUrl(i.url)]));
       } else if (i.pinned) {
-        // Placement among pinned units is not compared; member order IS.
+        // Both placement among pinned units and internal member order matter.
         pinned.push(JSON.stringify(["ps", i.name || null, normStackColor(i.color),
           (i.tabs || []).map((x) => normUrl(x.url))]));
       } else {
@@ -1667,7 +1691,7 @@
           (i.tabs || []).map((x) => normUrl(x.url))]));
       }
     }
-    return JSON.stringify([pinned.sort(), sequence]);
+    return JSON.stringify([pinned, sequence]);
   }
 
   function isEmptySnap(snap) {
@@ -2887,8 +2911,8 @@
   //     gesture, and "do-not-reparent" is not relied on to prevent it;
   //   - the strip is re-read before every move rather than simulated, because
   //     the browser may reposition more than what was asked;
-  //   - pinned units keep their placement in the upper strip; the lower-strip
-  //     pass orders members inside both pinned and ordinary stacks;
+  //   - pinned and unpinned units are ordered in separate passes, with no
+  //     cross-section anchors; Vivaldi controls the pinned section's placement;
   //   - a tab no document speaks for (loading and unknown, blank, excepted) is
   //     never moved and simply keeps its place.
   // A failed placement aborts this order pass. The caller holds publication
@@ -2917,10 +2941,11 @@
     const liveIds = (u) => {
       if (u.kind === "tab") {
         const t = byId.get(u.id);
-        return mine(t) && !t.pinned && gidOf(t) == null ? [t.id] : [];
+        return mine(t) && !!t.pinned === u.pinned && gidOf(t) == null ? [t.id] : [];
       }
       const gid = gidOfPlan(u.plan);
-      return gid == null ? [] : runOf(gid);
+      const ids = gid == null ? [] : runOf(gid);
+      return ids.every(id => !!byId.get(id).pinned === u.pinned) ? ids : [];
     };
     // Keep the anchor's identity all the way to Vivaldi; a strip index is
     // useful for the adjacency check but is NOT a move target.
@@ -2938,36 +2963,43 @@
     };
 
     // --- The sequence of units ------------------------------------------------
-    await readStrip();
-    const units = [];
-    for (const u of orderPlan) {
-      const ids = liveIds(u);
-      if (!ids.length) continue;
-      u.pos = Math.min(...ids.map((id) => byId.get(id).index));
-      units.push(u);
-    }
     let moves = 0;
-    if (units.length >= 2) {
-      const rank = new Map(units.map((u, i) => [u, i])); // orderPlan IS document order
-      const current = units.slice().sort((a, b) => a.pos - b.pos);
-      const keep = lisSet(current.map((u) => rank.get(u)));
-      const settled = new Set(current.filter((_, i) => keep.has(i)));
-      const firstKept = units.find((u) => settled.has(u));
-      for (let di = 0; di < units.length; di++) {
-        const unit = units[di];
-        if (settled.has(unit)) continue;
-        // Anchor: the predecessor in the sequence, which is already in place
-        // (kept, or moved on an earlier turn of this loop) — or, for a unit that
-        // heads the sequence, the first KEPT unit, which it goes in front of.
-        const after = di > 0;
-        const anchor = after ? units[di - 1] : firstKept;
-        if (!anchor || anchor === unit) { settled.add(unit); continue; }
-        await readStrip();
-        const movers = liveIds(unit), anchorIds = liveIds(anchor);
-        if (!movers.length || !anchorIds.length) { settled.add(unit); continue; }
-        if (await moveNextTo(movers, anchorIds, after, unit.kind + " " + (unit.what || ""))) moves++;
-        settled.add(unit);
+    for (const pinned of [true, false]) {
+      await readStrip();
+      const units = [];
+      for (const u of orderPlan.filter(u => u.pinned === pinned)) {
+        const ids = liveIds(u);
+        if (!ids.length) continue;
+        u.pos = Math.min(...ids.map((id) => byId.get(id).index));
+        units.push(u);
       }
+      if (units.length >= 2) {
+        const rank = new Map(units.map((u, i) => [u, i])); // orderPlan IS document order
+        const current = units.slice().sort((a, b) => a.pos - b.pos);
+        const keep = lisSet(current.map((u) => rank.get(u)));
+        const settled = new Set(current.filter((_, i) => keep.has(i)));
+        const firstKept = units.find((u) => settled.has(u));
+        for (let di = 0; di < units.length; di++) {
+          const unit = units[di];
+          if (settled.has(unit)) continue;
+          // Anchor: the predecessor in the sequence, which is already in place
+          // (kept, or moved on an earlier turn of this loop) — or, for a unit that
+          // heads the sequence, the first KEPT unit, which it goes in front of.
+          const after = di > 0;
+          const anchor = after ? units[di - 1] : firstKept;
+          if (!anchor || anchor === unit) { settled.add(unit); continue; }
+          await readStrip();
+          const movers = liveIds(unit), anchorIds = liveIds(anchor);
+          if (!movers.length || !anchorIds.length) throw new Error("order: unit changed during placement");
+          if (await moveNextTo(movers, anchorIds, after, unit.kind + " " + (unit.what || ""))) moves++;
+          settled.add(unit);
+        }
+      }
+      await readStrip();
+      const observed = units.map(u => ({ u, ids: liveIds(u) }));
+      if (observed.some(x => !x.ids.length) || observed.slice()
+           .sort((a, b) => byId.get(a.ids[0]).index - byId.get(b.ids[0]).index)
+           .some((x, i) => x.u !== units[i])) throw new Error("order: section sequence did not land");
     }
 
     // --- The sequence of members inside each stack ----------------------------
@@ -3027,7 +3059,7 @@
   // the sequence on a clean restore. Everything else — a tab already present in
   // the wrong place, a stack that moved, a tab appended here that sits next to
   // its opener there — is put right by the ORDER PHASE that runs last
-  // (applyOrder): whole units moved to strip indices with tabsPrivate.move,
+  // (applyOrder): whole units moved relative to external-ID anchors,
   // never chrome.tabs.move(id, {index:-1}), whose index spans all workspaces
   // and re-homes the tab to a neighbouring workspace.
   async function applyDesired(workspaceName, desired) {
@@ -3158,7 +3190,7 @@
         availTop.get(t.nurl).push(t);
       }
       // Every tab this document speaks for, with the pin state it wants.
-      // Applied LAST (pin phase), after every move is done. A stack's members
+      // Applied after grouping, before the pin-preserving order moves. A stack's members
       // are in it too, carrying the stack's own pin state: a stack is pinned as
       // a whole, one member at a time, because that is the only way the API
       // offers.
@@ -3172,7 +3204,7 @@
       // the live tabs that satisfy it. The order phase runs off this rather
       // than re-matching URLs, so a tab created by this very apply — `loading`,
       // and therefore `volatile` — is placed like any other (see applyOrder).
-      const orderPlan = []; // [{kind:"tab", id, what} | {kind:"stack", plan}]
+      const orderPlan = []; // [{kind:"tab", id, what, pinned} | {kind:"stack", plan, pinned}]
       // A pinned tab that sits inside a stack is taken out of it. The pin is
       // released first — no build has been checked for what a move does to a
       // pinned tab — then the tab is detached like any other; the pin phase
@@ -3197,7 +3229,7 @@
           if (have && have.length) {
             const kept = have.shift();
             pinPlan.set(kept.id, !!item.pinned);
-            if (!item.pinned) orderPlan.push({ kind: "tab", id: kept.id, what: nu });
+            orderPlan.push({ kind: "tab", id: kept.id, what: nu, pinned: !!item.pinned });
             clearOpenAttempts(nu); // it stuck — forget any past churn
             continue;
           }
@@ -3211,7 +3243,7 @@
           if (reuse) {
             clearOpenAttempts(nu);
             pinPlan.set(reuse.id, !!item.pinned);
-            if (!item.pinned) orderPlan.push({ kind: "tab", id: reuse.id, what: nu });
+            orderPlan.push({ kind: "tab", id: reuse.id, what: nu, pinned: !!item.pinned });
             if (reuse.gid == null) continue; // already top-level: leave it be
             // Out of a PINNED stack it comes out pinned, and no build has been
             // checked for what a move does to a pinned tab — so release the pin
@@ -3223,7 +3255,7 @@
             if (out) continue;
             console.warn(LOG, "could not unstack", item.url, "— recreating it instead");
             pinPlan.delete(reuse.id);
-            if (!item.pinned) orderPlan.pop();
+            orderPlan.pop();
             toRemove.push(reuse.id);
           }
           if (!mayOpen(nu, item.url)) continue;
@@ -3268,7 +3300,7 @@
             }
             if (!item.pinned) pinPlan.set(id, false);
           }
-          if (!item.pinned) orderPlan.push({ kind: "tab", id, what: nu });
+          orderPlan.push({ kind: "tab", id, what: nu, pinned: !!item.pinned });
           // VIVA-DIAG (verbose): console.debug(LOG, "created top tab", id, item.url);
         } else {
           const gid = matchLiveGid.get(item);
@@ -3378,9 +3410,8 @@
             colorClaimed: wantColor !== undefined || !!(liveStack && liveStack.color),
           };
           stackPlans.push(plan);
-          // Upper-strip placement excludes pinned stacks. Their member order
-          // is applied separately from stackPlans, after pins have settled.
-          if (!wantPin) orderPlan.push({ kind: "stack", plan });
+          // Whole-stack placement is separate from internal member ordering.
+          orderPlan.push({ kind: "stack", plan, pinned: wantPin });
         }
        } catch (e) {
         console.error(LOG, "reconcile create-phase item failed", item && item.type, item && (item.name || item.url), e);

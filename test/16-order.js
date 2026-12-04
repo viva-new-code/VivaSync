@@ -4,8 +4,8 @@
 // its first member). Creation order alone reproduces it only on a clean
 // restore: a tab already present keeps its place, and a tab appended here sits
 // next to its opener there. So the order phase of applyDesired (R2.2.2b) puts
-// the workspace's UNITS — an unpinned top-level tab, or a whole stack — into
-// the document's sequence with the fewest moves, and the signature compares
+// the workspace's UNITS — a top-level tab, or a whole stack — into separate
+// pinned/unpinned sequences with the fewest moves, and the signature compares
 // that sequence (an order that were compared but not reproduced would look
 // like unpublished local news for ever — invariant 4).
 // This file pins:
@@ -17,7 +17,7 @@
 //   - §4: a tab that arrives at a NEW position is created and then placed;
 //   - §5-§6: a stack is created with its members in document order and moves
 //     as ONE run, every member in one call;
-//   - §7: what is NOT compared and never moved — the pinned strip;
+//   - §7: a local pinned-tab reorder is published;
 //   - §11: a tab a peer opened from a link is created here and is `loading`,
 //     hence `volatile` — an order phase that matched units by URL and skipped
 //     volatile ones would leave it at the end of the strip. Identity comes
@@ -142,7 +142,7 @@ const now = () => Date.now() / 1000;
   await awaitDoc(() => ownDoc().version === 15);
 
   // ===========================================================================
-  // 7. Not compared, never moved: the pinned strip.
+  // 7. Ordering within the pinned strip is synchronized independently.
   // ===========================================================================
   env.pin(12, true); // B
   env.pin(14, true); // D
@@ -150,9 +150,11 @@ const now = () => Date.now() / 1000;
   ok("7a. pinning is published (control: the write path is alive)",
      ownDoc().items.filter((i) => i.pinned).length === 2, docOrder());
   env.moveTab(14, 0); // D in front of B: two pinned tabs swap
-  await env.sleep(6500);
-  ok("7b. reordering PINNED tabs is not a change (no publish)",
-     ownDoc().origin === "boxA" && ownDoc().version === 16, `${prov()} ${env.layout(WORK)}`);
+  await awaitDoc(() => ownDoc().version === 17);
+  ok("7b. reordering pinned tabs is published as a fresh origination",
+     ownDoc().origin === "boxA" && ownDoc().version === 17 &&
+       ownDoc().items.filter(i => i.pinned).map(i => i.url).join() === [D,B].join(),
+     `${prov()} ${env.layout(WORK)}`);
 
   // ===========================================================================
   // 8. A tab no document speaks for keeps its place and is never moved.

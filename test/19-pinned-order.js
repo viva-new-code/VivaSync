@@ -1,4 +1,4 @@
-// Internal pinned-stack order is independent of placement among pinned units.
+// Internal pinned-stack order and placement among pinned units both synchronize.
 // Exercise the 8.3 external-ID, lower-strip receive path and provenance rules.
 const { createEnv, ok, done } = require('./harness');
 const WORK = 1717425015828;
@@ -41,9 +41,9 @@ const wait = async (label, pred) => {
   const baseline=own().version;
   env.moveTabs([21,22,23],0); // user moves a whole pinned stack
   env.moveTab(41,0); // and a standalone pinned tab
-  await env.sleep(180);
-  ok('1. moving pinned units alone remains order-insensitive',own().version===baseline);
-  const placement=pinnedUnits();
+  await wait('pinned unit publication',()=>own().version>baseline);
+  ok('1. moving pinned units alone publishes a fresh origination',own().origin==='boxA');
+  const placement=[41,'other','pair',11];
 
   const calls=[], original=vivaldi.tabsPrivate.move;
   vivaldi.tabsPrivate.move=(o,cb)=>{calls.push(structuredClone(o));return original(o,cb);};
@@ -52,8 +52,9 @@ const wait = async (label, pred) => {
   await W.reconcile('Work');
   await wait('reversal ACK',()=>own().version===10);
   ok('2a. peer pinned member reversal is applied exactly',equal(members('Pair'),[4,3,2].map(url)));
-  ok('2b. standalone pinned tabs and pinned stack placement stay local',equal(pinnedUnits(),placement));
-  ok('2c. reversal uses two tab external-ID lower-strip moves',calls.length===2 && calls.every(o=>
+  ok('2b. standalone pinned tabs and pinned stacks follow peer placement',equal(pinnedUnits(),placement));
+  const lowerCalls=calls.filter(o=>o.tweaks.includes('strip-down'));
+  ok('2c. member reversal uses two tab external-ID lower-strip moves',lowerCalls.length===2 && lowerCalls.every(o=>
     o.extIds?.length===1 && o.extIds[0].startsWith('tab-') && o.workspaceId===WORK &&
     o.tweaks.includes('strip-down') && !o.tweaks.includes('strip-up')),
     JSON.stringify(calls));

@@ -2,7 +2,7 @@
 
 Two layers, with very different trust levels:
 
-- **The offline suite** (`00`–`18`) replaces the browser with in-memory doubles
+- **The offline suite** (`00`–`20`) replaces the browser with in-memory doubles
   and drives `mod/vivasync-mod.js` in plain Node. Fast, deterministic, runs anywhere.
   It tests engine rules under the model's assumptions.
 - **`live-receive.js`** launches real Vivaldi with a fresh temporary profile,
@@ -563,7 +563,7 @@ by identity, so nothing but the pin phase ever touches it (R2.2.2a).
   so it is published as a fresh origination; the peer's acknowledgement of it
   comes back under this device's origin and is not applied.
 - **§7** — a pinned tab that arrives at a **new** URL is created pinned with a
-  create-time workspace and never moved: no `unpin-by-move`, no `pin` op.
+  create-time workspace without workspace repositioning: no `unpin-by-move`, no `pin` op.
 - **§8** — a `pinned` flag on a stack member is **hoisted**: the tab is
   top-level and pinned, no stack is built from it, and once the document lists
   it unpinned the stack is built from the same tabs (the member is unpinned
@@ -600,8 +600,8 @@ by identity, so nothing but the pin phase ever touches it (R2.2.2a).
 
 ### `16-order.js` — tab-bar order syncs, and a reorder is never a swap
 
-The order phase (`applyOrder`, R2.2.2b) moves **units** — an unpinned top-level
-tab, or a whole stack — into the document's sequence with the fewest moves, and
+The order phase (`applyOrder`, R2.2.2b) moves **units** — a top-level
+tab, or a whole stack — within separate pinned/unpinned sequences with the fewest moves, and
 the signature compares that sequence.
 
 - **§1-§2** — a peer's order is rendered with exactly the moves it needs (one,
@@ -613,8 +613,7 @@ the signature compares that sequence.
   moved to where the document puts it: one create, one move.
 - **§5-§6** — a new stack is built with its members in document order and
   placed; a stack moves as **one run**, both members in one `move` op.
-- **§7** — not compared, never moved: reordering pinned tabs publishes
-  nothing (pinning itself does — the control).
+- **§7** — reordering pinned tabs publishes a fresh origination, just like pinning.
 - **§8** — an empty new tab in the middle of the strip is never moved and is
   still there afterwards; the synced units around it are in order.
 - **§9** — after the apply, a second reconcile moves nothing and nothing more
@@ -710,6 +709,25 @@ tabs, which no document lists. The open therefore merges (invariant 4,
   first and publish above the peer's version; published beside it (equal
   version, newer clock), the peer would adopt ours and lose its tab.
 
+### `19-pinned-order.js` — member order independent of pinned-unit placement
+
+Checks exact peer reversals and local-drag publication inside pinned stacks,
+loading-member insertion, creation, extension, pin/unpin and pin-phase rebuilds.
+It asserts that standalone pinned tabs and whole pinned stacks receive peer
+placement independently of internal member order. Member moves use tab
+external ids, explicit workspace and `strip-down`, preserving pins, groups,
+names and colours. A pin-damaging move must hold publication, including manual
+writes, until a successful reapply of the same pending provenance.
+
+### `20-pinned-units.js` — pinned tabs and whole stacks share an ordered section
+
+Checks minimal mixed-unit rotations/reversals, local stack and standalone-tab
+drag publication, independent document subsequences even when pin states are
+interleaved, pinned-only workspaces and loading pinned newborns. It verifies
+pin/group/workspace/name/colour preservation and that foreign/excepted pins
+are not explicitly moved. A pin-damaging whole-stack move must block publication,
+including manual writes, then recover under the same pending provenance.
+
 ## Harness notes
 
 The harness's `addTab` fires no `tabs.onCreated`, so every change in files 11,
@@ -747,7 +765,12 @@ only thing standing between you and a suite that passes over broken code.
 disabled, serves local test pages, and removes the profile on exit. Set
 `VIVALDI_BIN` to test a different build. It checks what happens **after a
 peer note arrives**, including order, name, group membership, pins and the
-resulting note's origin/version. It does not need a Sync account or your
+resulting note's origin/version. Pinned member sequences are compared exactly
+after reversal, rotation, middle insertion, creation and pin/unpin. Multiple
+pinned stacks and standalone pins must follow the peer's upper-strip subsequence
+while preserving pins and member order. Local native stack and standalone-pin
+drags must publish without manual reconciliation, and unpinned order is checked
+independently. It does not need a Sync account or your
 existing profile. A failing assertion exits nonzero.
 
 For manual inspection of an existing profile:

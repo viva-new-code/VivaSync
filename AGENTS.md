@@ -8,7 +8,7 @@ A Vivaldi browser **mod** (not an extension) that synchronizes selected workspac
 
 No build step, no package manager. All source files are used directly. The offline test suite needs only Node.
 
-`docs/SPEC.md` is the specification the mod is built to (requirements R0–R4, each with its rationale). Its last section, **Approaches that failed** (entries F0a–F18), records designs that were tried and abandoned and why. Read it before changing the engine: several obvious-looking simplifications are on that list.
+`docs/SPEC.md` is the specification the mod is built to (requirements R0–R4, each with its rationale). Its last section, **Approaches that failed** (entries F0a–F21), records designs that were tried and abandoned and why. Read it before changing the engine: several obvious-looking simplifications are on that list.
 
 ## Install / uninstall
 
@@ -161,7 +161,7 @@ node test/cdp.js 'VivaSync.diagNotes()'   # evaluate in a RUNNING browser's main
   comes back into the document when the exception is dropped.
 - **`test/15-pinned.js` pins the pin state** — applied in place, in both
   directions, after every move; a pinned tab at a new URL created pinned and
-  never moved; a user's pin published as a fresh origination; a build that
+  without a workspace-positioning move; a user's pin published as a fresh origination; a build that
   refuses to pin costing nothing but the pin (`env.setPinSupport(false)`);
   **a mixed group is not a stack** — a pinned newborn Vivaldi drops into the
   active tab's stack is taken back out (§11), a member a document claims is
@@ -176,7 +176,7 @@ node test/cdp.js 'VivaSync.diagNotes()'   # evaluate in a RUNNING browser's main
   the fewest moves (a rotation is one move; re-asserting the same order is
   none), a user's drag published as a fresh origination, a new tab placed
   where the document puts it, a stack built in document order and moved as
-  **one run**, the pinned strip **not** compared and never moved, a tab no
+  **one run**, a local pinned-tab reorder published, a tab no
   document speaks for keeping its place, and the rendering acknowledged under
   the peer's provenance with nothing published after. §11 is a newborn that is
   still `loading`, hence volatile, which must still be placed — the reason the
@@ -184,6 +184,18 @@ node test/cdp.js 'VivaSync.diagNotes()'   # evaluate in a RUNNING browser's main
   (`env.setLoadLatency`). §12-§14 are the member order inside a stack.
   `env.moveTab(id, index)` / `env.moveTabs(ids, index)` are the user dragging;
   positional `tabsPrivate.move` calls log a `move` op.
+- **`test/19-pinned-order.js` covers internal pinned-stack order** — exact peer
+  reversal and local-drag publication, loading-member insertion, creation,
+  extension and pin-phase rebuilding; preservation of pins, names, colours,
+  workspace and pinned-unit placement; and a pin-damaging move held pending
+  until the same provenance can be safely reapplied. `test/live-receive.js`
+  checks exact pinned member sequences on the real Vivaldi backend.
+- **`test/20-pinned-units.js` covers pinned top-level order** — standalone tabs
+  and whole stacks, minimal rotation/reversal, local drags, loading newborns,
+  pinned-only workspaces and independent pinned/unpinned subsequences. Pins,
+  membership, workspace, names and colours survive; foreign/excepted pins are
+  not explicitly moved. A pin-damaging whole-stack move holds publication and
+  can recover under the same pending provenance.
 - **`test/18-move-in.js` pins the merge on open** (invariant 4) — loose tabs
   and a whole stack moved into a synced workspace that has a peer's newer state
   waiting survive the switch into it, the peer's own changes are applied too, a
@@ -431,12 +443,12 @@ details):
    and back would be closed. A deferred pull sets `pullWanted`, and
    `writeChanged` retries it the moment the write lands, instead of leaving the
    device one document behind until the next unrelated note event. The
-   signature (`signature`) compares the **sequence of unpinned top-level
-   items** and each unpinned stack's member sequence — the order phase
-   reproduces both, so a reorder is a change like any other — and stays
-   order-insensitive over the pinned strip alone, which nothing reproduces (the
-   mod never moves a pinned tab, and a pinned stack is part of that strip: it
-   is compared by name, colour and member set, not by order). An order that
+   signature (`signature`) compares independent **sequences of pinned and unpinned top-level
+   items** and every stack's member sequence, pinned or unpinned — the order phase
+   reproduces these, so a reorder is a change like any other. Cross-pin interleaving
+   is ignored: same-pin anchors leave Vivaldi in control of its native sections. A pinned stack's
+   member sequence is compared and applied with lower-strip moves that preserve
+   its pins, group, workspace and place among pinned units. An order that
    were compared but not reproduced would look like unpublished local news for
    ever; comparing it is safe because the order phase reproduces it, and —
    more importantly — because a rendering the browser will not reproduce

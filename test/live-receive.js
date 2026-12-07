@@ -51,6 +51,12 @@ async function receive(port) {
     [stack(true),tab(1),tab(4)],
     [tab(1),tab(4)],
     [stack(true),tab(1),tab(4)], // receive a pinned stack when neither tab exists here
+    [stack(true,[3,2]),tab(1),tab(4)], // reorder pinned members in place
+    [stack(true,[3,5,2]),tab(1),tab(4)], // insert a pinned member in the middle
+    [stack(true,[2,5,3]),tab(1),tab(4)], // reverse a three-member pinned stack
+    [stack(true,[3,2,5]),tab(1),tab(4)], // rotate last member before first
+    [stack(false,[3,2,5]),tab(1),tab(4)], // unpin and reorder in one apply
+    [stack(true,[5,3,2]),tab(1),tab(4)], // pin and reorder in one apply
   ];
   for (const [i, items] of steps.entries()) {
     const version = 100+i, content = JSON.stringify({workspace:name,origin:'peer',version,timestamp:version,items});
@@ -61,7 +67,7 @@ async function receive(port) {
     const view = x => x.map(t => {
       if (t.type === 'tab') return t.url;
       const members = t.tabs.map(m => m.url);
-      return [t.name, !!t.pinned, t.pinned ? members.sort() : members];
+      return [t.name, !!t.pinned, members];
     });
     const doc = await ack();
     if (doc.origin !== 'peer' || JSON.stringify(view(doc.items)) !== JSON.stringify(view(items))) {
@@ -73,16 +79,75 @@ async function receive(port) {
     const actual = live.map(t=>t.url);
     const groupAt = items.findIndex(t => t.type === 'stack');
     const group = items[groupAt];
-    if (group?.pinned) { actual.splice(0,2,...actual.slice(0,2).sort()); expected.splice(0,2,...expected.slice(0,2).sort()); }
     if (JSON.stringify(expected) !== JSON.stringify(actual)) throw new Error(`strip: ${actual}; expected ${expected}`);
     if (group) {
-      const members = live.slice(groupAt, groupAt+2);
-      const [a,b] = members.map(t=>JSON.parse(t.vivExtData));
-      if (!a.group || a.group !== b.group || a.fixedGroupTitle !== 'Spanish' ||
+      const members = live.slice(groupAt, groupAt+group.tabs.length);
+      const exts = members.map(t=>JSON.parse(t.vivExtData));
+      if (!exts[0].group || !exts.every(e => e.group === exts[0].group && e.fixedGroupTitle === 'Spanish') ||
           !members.every(t=>t.pinned === group.pinned)) throw new Error('stack missing from strip');
     }
   }
-  return 'PASS: peer note events reproduced creation, reorder, named stack and pinned stack';
+  // Pinned units follow the peer within their native section, independently
+  // of the member sequences inside each stack.
+  const other = ns => ({type:'stack',name:'Other',pinned:true,tabs:ns.map(n=>({...tab(n),pinned:true}))});
+  const deliver = async (version, items) => {
+    await vivaldi.notes.update(peer.id,{content:JSON.stringify({workspace:name,origin:'peer',version,timestamp:version,items})});
+    await wait('pinned units ACK '+version,async()=>{
+      const doc=JSON.parse((await own()).content);
+      return doc.version===version && doc.origin==='peer';
+    });
+  };
+  const pinnedUnits = async () => {
+    const seen=new Set();
+    return (await chrome.tabs.query({windowId:anchor.windowId})).sort((a,b)=>a.index-b.index)
+      .filter(t=>t.pinned && JSON.parse(t.vivExtData).workspaceId===ws).flatMap(t=>{
+        const e=JSON.parse(t.vivExtData), key=e.group || e.ext_id;
+        if(seen.has(key))return []; seen.add(key);return [e.group ? e.fixedGroupTitle : t.url];
+      });
+  };
+  await deliver(200,[{...tab(6),pinned:true},stack(true,[5,3,2]),other([7,8]),tab(1),tab(4)]);
+  // A pinned newborn can take the existing workspace-placement fallback and
+  // lose its pin. Establish the requested pin on the now-materialized tab
+  // before measuring a pure member reorder, which must not move pinned units.
+  await deliver(201,[{...tab(6),pinned:true},stack(true,[5,3,2]),other([7,8]),tab(1),tab(4)]);
+  const pinnedPlacement=await pinnedUnits();
+  if(pinnedPlacement.length!==3) throw new Error('expected two pinned stacks and one standalone pin');
+  await deliver(202,[other([8,7]),stack(true,[2,3,5]),{...tab(6),pinned:true},tab(1),tab(4)]);
+  if(JSON.stringify(await pinnedUnits())!==JSON.stringify(['Other','Spanish',url(6)])) throw new Error('pinned unit order did not land: '+JSON.stringify({before:pinnedPlacement,after:await pinnedUnits(),log:VivaSync.log(60)}));
+  const doc=JSON.parse((await own()).content);
+  for(const [title,ns] of [['Spanish',[2,3,5]],['Other',[8,7]]]){
+    const st=doc.items.find(i=>i.type==='stack' && i.name===title);
+    const live=(await chrome.tabs.query({windowId:anchor.windowId})).sort((a,b)=>a.index-b.index)
+      .filter(t=>JSON.parse(t.vivExtData).fixedGroupTitle===title);
+    if(JSON.stringify(st?.tabs.map(t=>t.url))!==JSON.stringify(ns.map(url)) ||
+       JSON.stringify(live.map(t=>t.url))!==JSON.stringify(ns.map(url)) ||
+       !live.every(t=>t.pinned && JSON.parse(t.vivExtData).workspaceId===ws)) throw new Error('pinned member state mismatch');
+  }
+  await deliver(203,[stack(true,[2,3,5]),{...tab(6),pinned:true},other([8,7]),tab(1),tab(4)]);
+  if(JSON.stringify(await pinnedUnits())!==JSON.stringify(['Spanish',url(6),'Other'])) throw new Error('pinned rotation did not land');
+  const native = await chrome.tabs.query({windowId:anchor.windowId});
+  const ext = t => JSON.parse(t.vivExtData);
+  const moved = await vivaldi.tabsPrivate.move({extIds:[ext(native.find(t=>ext(t).fixedGroupTitle==='Other')).group],
+    target:ext(native.find(t=>ext(t).fixedGroupTitle==='Spanish')).group,workspaceId:ws,
+    tweaks:['do-not-reparent','above','strip-up']});
+  if(moved.success===false) throw new Error(JSON.stringify(moved));
+  await wait('local pinned stack drag',async()=>{
+    const d=JSON.parse((await own()).content);
+    return d.origin===device && d.version>203 && d.items.filter(i=>i.pinned)[0]?.name==='Other';
+  });
+  const localVersion=JSON.parse((await own()).content).version;
+  const tabMove = await vivaldi.tabsPrivate.move({extIds:[ext(native.find(t=>t.url===url(6))).ext_id],
+    target:ext(native.find(t=>ext(t).fixedGroupTitle==='Other')).group,workspaceId:ws,
+    tweaks:['do-not-reparent','above','strip-up']});
+  if(tabMove.success===false) throw new Error(JSON.stringify(tabMove));
+  await wait('local pinned tab drag',async()=>{
+    const d=JSON.parse((await own()).content);
+    return d.origin===device && d.version>localVersion && d.items.filter(i=>i.pinned)[0]?.url===url(6);
+  });
+  const finalTabs = (await chrome.tabs.query({windowId:anchor.windowId})).sort((a,b)=>a.index-b.index)
+    .filter(t=>ext(t).workspaceId===ws);
+  if(finalTabs.filter(t=>t.pinned).length!==6 || !finalTabs.slice(0,6).every(t=>t.pinned) || JSON.stringify(finalTabs.filter(t=>!t.pinned).map(t=>t.url))!==JSON.stringify([url(1),url(4)])) throw new Error('pin state, native pinned section or unpinned order changed');
+  return 'PASS: peer and local pinned unit order, whole-stack moves, exact member order, pin state, and independent unpinned section';
 }
 
 (async () => {
